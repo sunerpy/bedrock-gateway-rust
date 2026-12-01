@@ -37,7 +37,7 @@ use crate::config::capabilities::ModelCapabilityConfig;
 use crate::config::AppSettings;
 use crate::domain::{
     ModelCapabilities, NormalizedResponsesRequest, RawResponsesStream, ResponsesBackend,
-    ResponsesProvider, ResponsesStream,
+    ResponsesProvider, ResponsesStream, WebSearchStatus,
 };
 use crate::error::AppError;
 use crate::openai::responses_schema::ResponsesResponse;
@@ -138,6 +138,17 @@ impl ResponsesProvider for CompositeResponsesProvider {
             return Err(Self::mantle_unavailable_err(req));
         }
         self.select(backend).respond_raw_stream(req).await
+    }
+
+    /// MUST delegate for the same reason: the trait default reports no status.
+    /// A mantle request on an instance without mantle fails before any status
+    /// matters, so it reports none.
+    fn web_search_status(&self, req: &NormalizedResponsesRequest) -> Option<WebSearchStatus> {
+        let backend = self.backend(req);
+        if backend == ResponsesBackend::Mantle && !self.mantle_enabled {
+            return None;
+        }
+        self.select(backend).web_search_status(req)
     }
 }
 

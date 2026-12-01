@@ -53,7 +53,7 @@ use futures::StreamExt;
 
 use crate::domain::{
     gen_request_id, ChatBackend, NormalizedChatRequest, NormalizedResponsesRequest, RawChatStream,
-    ResponsesBackend, WebSearchHeader,
+    ResponsesBackend, WebSearchHeader, WebSearchStatus,
 };
 use crate::error::AppError;
 use crate::openai::completions_schema::{CompletionChoice, CompletionRequest, CompletionResponse};
@@ -706,7 +706,8 @@ fn error_envelope_json(err: &AppError) -> String {
 /// then dispatches through the [`ResponsesProvider`]: `stream: true` returns an
 /// SSE response built from the provider's [`ResponsesStream`] (each event →
 /// `event: <type>\ndata: <json>`, with NO `[DONE]` terminator); otherwise
-/// `Json(ResponsesResponse)`. Both branches set the `openai-model` header.
+/// `Json(ResponsesResponse)`. Both branches set the `openai-model` header, and
+/// the `X-Weniq-Web-Search` status header when the request sent that header.
 pub async fn responses(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -724,14 +725,6 @@ pub async fn responses(
     let is_stream = request.stream.unwrap_or(false);
     let client_model = request.model.clone();
     let reasoning_effort = request.reasoning_effort_label().to_string();
-    tracing::info!(
-        request_id = %request_id,
-        model = %client_model,
-        stream = is_stream,
-        reasoning_effort = %reasoning_effort,
-        web_search = web_search.as_str(),
-        "responses request received"
-    );
     let normalized = NormalizedResponsesRequest {
         request,
         resolved_model: resolved_model.clone(),
@@ -740,6 +733,16 @@ pub async fn responses(
         raw_body: body,
         web_search,
     };
+    let web_search_status = state.responses.web_search_status(&normalized);
+    tracing::info!(
+        request_id = %request_id,
+        model = %client_model,
+        stream = is_stream,
+        reasoning_effort = %reasoning_effort,
+        web_search = web_search.as_str(),
+        web_search_status = web_search_status.map_or("none", WebSearchStatus::as_str),
+        "responses request received"
+    );
 
     if is_stream {
         // Raw-bytes passthrough lane (Mantle): when the provider offers a raw
@@ -763,9 +766,9 @@ pub async fn responses(
                 ttfb_ms = received_at.elapsed().as_millis(),
                 "responses raw streaming started"
             );
-            return Ok(with_model_header(
-                responses_raw_sse_response(raw),
-                &client_model,
+            return Ok(with_web_search_header(
+                with_model_header(responses_raw_sse_response(raw), &client_model),
+                web_search_status,
             ));
         }
         match state.responses.respond_stream(&normalized).await {
@@ -776,9 +779,9 @@ pub async fn responses(
                     ttfb_ms = received_at.elapsed().as_millis(),
                     "responses streaming started"
                 );
-                Ok(with_model_header(
-                    responses_sse_response(stream),
-                    &client_model,
+                Ok(with_web_search_header(
+                    with_model_header(responses_sse_response(stream), &client_model),
+                    web_search_status,
                 ))
             }
             Err(e) => {
@@ -824,9 +827,9 @@ pub async fn responses(
                     response.usage.input_tokens,
                     response.usage.output_tokens,
                 );
-                Ok(with_model_header(
-                    Json(response).into_response(),
-                    &client_model,
+                Ok(with_web_search_header(
+                    with_model_header(Json(response).into_response(), &client_model),
+                    web_search_status,
                 ))
             }
             Err(e) => {
@@ -912,6 +915,19 @@ fn responses_event_frame(event: &ResponseStreamEvent) -> Event {
 fn with_model_header(mut response: Response, client_model: &str) -> Response {
     if let Ok(value) = axum::http::HeaderValue::from_str(client_model) {
         response.headers_mut().insert(OPENAI_MODEL_HEADER, value);
+    }
+    response
+}
+
+/// Attach the `X-Weniq-Web-Search` response header with the provider's web
+/// search status (`on`, `off`, `unavailable` or `deferred`). A request without
+/// the header gets no status and so no header.
+fn with_web_search_header(mut response: Response, status: Option<WebSearchStatus>) -> Response {
+    if let Some(status) = status {
+        response.headers_mut().insert(
+            WEB_SEARCH_HEADER,
+            axum::http::HeaderValue::from_static(status.as_str()),
+        );
     }
     response
 }
@@ -2240,6 +2256,93 @@ mod tests {
             json["error"]["message"],
             "invalid X-Weniq-Web-Search header: expected on or off"
         );
+    }
+
+    /// [`MockResponses`] plus a fixed web search status.
+    struct WebSearchStatusMock(Option<crate::domain::WebSearchStatus>);
+
+    #[async_trait::async_trait]
+    impl ResponsesProvider for WebSearchStatusMock {
+        async fn respond(
+            &self,
+            req: &NormalizedResponsesRequest,
+        ) -> Result<ResponsesResponse, AppError> {
+            MockResponses.respond(req).await
+        }
+
+        async fn respond_stream(
+            &self,
+            req: &NormalizedResponsesRequest,
+        ) -> Result<ResponsesStream, AppError> {
+            MockResponses.respond_stream(req).await
+        }
+
+        fn web_search_status(
+            &self,
+            _req: &NormalizedResponsesRequest,
+        ) -> Option<crate::domain::WebSearchStatus> {
+            self.0
+        }
+    }
+
+    /// The provider's web search status reaches the client as the
+    /// `X-Weniq-Web-Search` response header on JSON and SSE responses, and no
+    /// such header is sent when the provider reports none.
+    #[tokio::test]
+    async fn web_search_status_header_reflects_the_provider() {
+        use crate::domain::WebSearchStatus;
+        let app = |status: Option<WebSearchStatus>| {
+            let state = AppState::new(
+                Arc::new(MockChat),
+                Arc::new(WebSearchStatusMock(status)),
+                Arc::new(MockEmbeddings),
+                Arc::new(RwLock::new(catalog())),
+                caps(),
+                Arc::new(KEY.to_string()),
+                Arc::new(settings()),
+                Arc::new(crate::bedrock::cache_support::CacheSupportRegistry::new()),
+            );
+            build_router(state, PREFIX)
+        };
+        let send_with = |status: Option<WebSearchStatus>, stream: bool| {
+            let router = app(status);
+            async move {
+                let body = format!(
+                    r#"{{"model":"anthropic.claude-3-sonnet-v1:0","input":"hi","stream":{stream}}}"#
+                );
+                let resp = router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/v1/responses")
+                            .header(AUTHORIZATION, auth())
+                            .header("content-type", "application/json")
+                            .header("X-Weniq-Web-Search", "on")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let header = resp
+                    .headers()
+                    .get(WEB_SEARCH_HEADER)
+                    .map(|v| v.to_str().unwrap().to_string());
+                (resp.status(), header)
+            }
+        };
+        for stream in [false, true] {
+            for (status, expected) in [
+                (Some(WebSearchStatus::On), Some("on")),
+                (Some(WebSearchStatus::Off), Some("off")),
+                (Some(WebSearchStatus::Unavailable), Some("unavailable")),
+                (Some(WebSearchStatus::Deferred), Some("deferred")),
+                (None, None),
+            ] {
+                let (code, header) = send_with(status, stream).await;
+                assert_eq!(code, StatusCode::OK, "{status:?} stream={stream}");
+                assert_eq!(header.as_deref(), expected, "{status:?} stream={stream}");
+            }
+        }
     }
 
     #[tokio::test]

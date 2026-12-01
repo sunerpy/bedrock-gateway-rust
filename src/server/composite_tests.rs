@@ -72,6 +72,19 @@ impl ResponsesProvider for RecordingProvider {
         let chunk: Result<Bytes, AppError> = Ok(Bytes::from(self.tag.as_bytes()));
         Ok(Some(Box::pin(futures::stream::iter(vec![chunk]))))
     }
+
+    /// A tag-dependent status, so a test can tell which inner provider the
+    /// composite asked.
+    fn web_search_status(
+        &self,
+        _req: &NormalizedResponsesRequest,
+    ) -> Option<crate::domain::WebSearchStatus> {
+        Some(if self.tag == "mantle" {
+            crate::domain::WebSearchStatus::Off
+        } else {
+            crate::domain::WebSearchStatus::On
+        })
+    }
 }
 
 fn canned_response(model: &str) -> ResponsesResponse {
@@ -378,6 +391,27 @@ async fn routes_claude_model_to_converse_inner() {
 /// Given a config with a mantle model but `bedrock_api_key: None`,
 /// When `resolve_mantle_enabled` runs,
 /// Then it disables mantle without failing boot.
+/// The web search status comes from the inner provider the request routes
+/// to, and a mantle request on an instance without mantle reports none.
+#[test]
+fn web_search_status_delegates_to_the_selected_inner() {
+    use crate::domain::WebSearchStatus;
+    let (composite, _converse, _mantle) = build();
+    assert_eq!(
+        composite.web_search_status(&normalized("anthropic.claude-3-sonnet")),
+        Some(WebSearchStatus::On)
+    );
+    assert_eq!(
+        composite.web_search_status(&normalized("openai.gpt-5.5")),
+        Some(WebSearchStatus::Off)
+    );
+    let (disabled, _converse, _mantle) = build_with_mantle_enabled(false);
+    assert_eq!(
+        disabled.web_search_status(&normalized("openai.gpt-5.5")),
+        None
+    );
+}
+
 #[test]
 fn startup_disables_mantle_when_model_but_no_bearer() {
     let config = mantle_model_config(Some(vec!["us-east-2".to_string()]));

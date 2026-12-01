@@ -1036,6 +1036,109 @@ fn provider_plan_reads_capability_and_backend() {
     );
 }
 
+/// The reported status follows the header and the plan: nothing without the
+/// header, `off` for `off`, and for `on` whether the plan declares a runnable
+/// search, defers it to the next user message, or cannot run it at all.
+#[test]
+fn status_matrix() {
+    use crate::domain::WebSearchStatus;
+    let plan = |declared: bool, gate: ExecGate| WebSearchPlan {
+        declared,
+        gate,
+        sources: CitationSources::default(),
+        used_in_answer: 0,
+    };
+    let rows = [
+        (
+            WebSearchHeader::Absent,
+            plan(true, ExecGate::Disabled),
+            None,
+        ),
+        (
+            WebSearchHeader::Absent,
+            plan(false, ExecGate::Disabled),
+            None,
+        ),
+        (
+            WebSearchHeader::Off,
+            plan(true, ExecGate::Disabled),
+            Some(WebSearchStatus::Off),
+        ),
+        (
+            WebSearchHeader::Off,
+            plan(false, ExecGate::Disabled),
+            Some(WebSearchStatus::Off),
+        ),
+        (
+            WebSearchHeader::On,
+            plan(true, ExecGate::Search),
+            Some(WebSearchStatus::On),
+        ),
+        (
+            WebSearchHeader::On,
+            plan(false, ExecGate::Search),
+            Some(WebSearchStatus::Deferred),
+        ),
+        (
+            WebSearchHeader::On,
+            plan(false, ExecGate::Unavailable),
+            Some(WebSearchStatus::Unavailable),
+        ),
+        (
+            WebSearchHeader::On,
+            plan(true, ExecGate::Unavailable),
+            Some(WebSearchStatus::Unavailable),
+        ),
+    ];
+    for (header, plan, expected) in rows {
+        assert_eq!(
+            web_search_status(header, &plan),
+            expected,
+            "{header:?} {plan:?}"
+        );
+    }
+    assert_eq!(WebSearchStatus::On.as_str(), "on");
+    assert_eq!(WebSearchStatus::Off.as_str(), "off");
+    assert_eq!(WebSearchStatus::Unavailable.as_str(), "unavailable");
+    assert_eq!(WebSearchStatus::Deferred.as_str(), "deferred");
+}
+
+/// The provider reports the status from its own backend switch and the
+/// model's capability, without a header nothing, and never logs the plan
+/// WARNs twice: the status is computed from the quiet plan.
+#[test]
+fn provider_status_reads_capability_and_backend() {
+    use crate::domain::{ResponsesProvider, WebSearchStatus};
+    let search = FakeSearch::new(Vec::new());
+    let with_backend = provider(&search);
+    let without_backend = provider_with(None, limits(), None);
+    let request = |model: &str, header: WebSearchHeader| {
+        let mut request = request_1(false);
+        request.model = model.to_string();
+        normalized(request, header)
+    };
+    assert_eq!(
+        with_backend.web_search_status(&request(SONNET, WebSearchHeader::On)),
+        Some(WebSearchStatus::On)
+    );
+    assert_eq!(
+        with_backend.web_search_status(&request("us.amazon.nova-pro-v1:0", WebSearchHeader::On)),
+        Some(WebSearchStatus::Unavailable)
+    );
+    assert_eq!(
+        without_backend.web_search_status(&request(SONNET, WebSearchHeader::On)),
+        Some(WebSearchStatus::Unavailable)
+    );
+    assert_eq!(
+        with_backend.web_search_status(&request(SONNET, WebSearchHeader::Off)),
+        Some(WebSearchStatus::Off)
+    );
+    assert_eq!(
+        with_backend.web_search_status(&request(SONNET, WebSearchHeader::Absent)),
+        None
+    );
+}
+
 #[test]
 fn loop_failure_code_classifies_later_binding_errors() {
     let binding = AppError::BadRequest(

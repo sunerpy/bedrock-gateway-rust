@@ -205,6 +205,39 @@ impl WebSearchHeader {
     }
 }
 
+/// What the gateway does with web search for one `/responses` request that
+/// sent the `X-Weniq-Web-Search` header, reported back in the response header
+/// of the same name so the client can tell "the model chose not to search"
+/// from "this gateway cannot search for this model".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebSearchStatus {
+    /// The request declares the gateway's web search and its calls can run.
+    On,
+    /// The request sent `off`: no search runs.
+    Off,
+    /// The request sent `on`, but this gateway cannot run web search for this
+    /// model (no backend, or the model lacks the `web_search` capability). The
+    /// request is served without it.
+    Unavailable,
+    /// The request sent `on` and search could run, but the request continues a
+    /// tool loop whose thinking predates the tool; it is served without search
+    /// and search starts with the next user message.
+    Deferred,
+}
+
+impl WebSearchStatus {
+    /// The header value: `on`, `off`, `unavailable` or `deferred`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Unavailable => "unavailable",
+            Self::Deferred => "deferred",
+        }
+    }
+}
+
 /// A provider-agnostic, normalized Responses-API request.
 ///
 /// The Responses-API analogue of [`NormalizedChatRequest`]: the original
@@ -286,6 +319,17 @@ pub trait ResponsesProvider: Send + Sync {
     ) -> Result<Option<RawResponsesStream>, AppError> {
         let _ = req;
         Ok(None)
+    }
+
+    /// The web search status to report for `req` in the
+    /// `X-Weniq-Web-Search` response header, or `None` to send no such header.
+    ///
+    /// Only a provider that runs the gateway's own web search answers `Some`,
+    /// and only when the request sent the header. The default (`None`) keeps
+    /// every other provider's responses unchanged.
+    fn web_search_status(&self, req: &NormalizedResponsesRequest) -> Option<WebSearchStatus> {
+        let _ = req;
+        None
     }
 }
 

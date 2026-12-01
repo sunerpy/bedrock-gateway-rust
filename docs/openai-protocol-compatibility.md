@@ -254,6 +254,19 @@ could run it: the first declaration would drop that thinking, the thinking of
 the loop's last assistant message included. Search then starts with the next
 user message. Every other request takes the single-call path unchanged.
 
+**Status header.** A request that sends `X-Weniq-Web-Search` gets a response
+header of the same name saying what the gateway did with it: `on` (the request
+declares the tool and its searches can run), `off` (the request sent `off`),
+`unavailable` (the request sent `on`, but no backend is configured or the model
+lacks the `web_search` capability, so the request is served without search) or
+`deferred` (search could run, but the request continues a tool loop whose
+thinking predates the tool; search starts with the next user message). The
+value comes from the same plan the request then follows
+(`ResponsesProvider::web_search_status`), so it is known before an SSE stream
+starts and JSON and SSE responses carry it alike. A request without the header
+gets no status header, mantle-backed models never send one, and error
+responses carry none.
+
 **The synthetic tool.** `web_search` with a frozen description and the schema
 `{"query": string}`, appended after every client tool (the tool-search lane's
 `tool_search` included) and before the tools cache point. A client tool that

@@ -65,7 +65,7 @@ use crate::bedrock::{cache, provider, tools};
 use crate::config::{AppSettings, Capability, RegionRoutingConfig};
 use crate::domain::{
     ModelCapabilities, NormalizedResponsesRequest, ResponsesProvider, ResponsesStream,
-    RouteOverride, WebSearchHeader,
+    RouteOverride, WebSearchHeader, WebSearchStatus,
 };
 use crate::error::{from_bedrock_sdk_error, AppError};
 use crate::openai::responses_schema::{ResponsesRequest, ResponsesResponse, ResponsesToolChoice};
@@ -151,10 +151,7 @@ impl BedrockResponsesProvider {
     /// here: the input translation then rejects it with the same 400 it has
     /// always returned, in the same order as any other request error.
     pub(crate) fn web_search_plan(&self, req: &NormalizedResponsesRequest) -> WebSearchPlan {
-        let scan = scan_web_search_history(&req.request).ok();
-        let backend_on = self.web_search.is_some();
-        let capable = self.caps.has(&req.resolved_model, Capability::WebSearch);
-        let plan = plan_web_search(req.web_search, backend_on, capable, scan.as_ref());
+        let (plan, backend_on, capable) = self.quiet_web_search_plan(req);
         if !plan.declared && plan.gate == ExecGate::Search {
             tracing::warn!(
                 request_id = %req.request_id,
@@ -171,6 +168,20 @@ impl BedrockResponsesProvider {
             );
         }
         plan
+    }
+
+    /// [`Self::web_search_plan`] without its WARNs, with the backend switch
+    /// and the capability it read. The status header reads the plan through
+    /// here so a request logs each WARN once.
+    fn quiet_web_search_plan(
+        &self,
+        req: &NormalizedResponsesRequest,
+    ) -> (WebSearchPlan, bool, bool) {
+        let scan = scan_web_search_history(&req.request).ok();
+        let backend_on = self.web_search.is_some();
+        let capable = self.caps.has(&req.resolved_model, Capability::WebSearch);
+        let plan = plan_web_search(req.web_search, backend_on, capable, scan.as_ref());
+        (plan, backend_on, capable)
     }
 
     /// The lane of `req`: InvokeModel for client tool search, else Converse.
@@ -914,6 +925,17 @@ impl ResponsesProvider for BedrockResponsesProvider {
             assembled.tool_registry,
             runtime,
         ))
+    }
+
+    /// The status of the gateway's web search for `req`, from the same plan
+    /// [`Self::respond`] and [`Self::respond_stream`] follow. A request
+    /// without the header gets none, so its response is unchanged.
+    fn web_search_status(&self, req: &NormalizedResponsesRequest) -> Option<WebSearchStatus> {
+        if req.web_search == WebSearchHeader::Absent {
+            return None;
+        }
+        let (plan, _, _) = self.quiet_web_search_plan(req);
+        responses_web_search::web_search_status(req.web_search, &plan)
     }
 }
 

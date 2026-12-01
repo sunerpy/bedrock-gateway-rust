@@ -67,7 +67,9 @@ use crate::bedrock::web_search::{
     build_results_payload, error_payload, sanitize_query, tool_result_block, url_citations,
     web_search_call_id, CitationSources, Source, WebSearchErrorCode,
 };
-use crate::domain::{NormalizedResponsesRequest, ResponsesStream, WebSearchHeader};
+use crate::domain::{
+    NormalizedResponsesRequest, ResponsesStream, WebSearchHeader, WebSearchStatus,
+};
 use crate::error::{responses_error, AppError};
 use crate::openai::responses_schema::{
     OutputContentPart, ResponseContentPart, ResponseInputItem, ResponseOutputItem,
@@ -151,6 +153,29 @@ pub(crate) fn plan_web_search(
         gate,
         sources,
         used_in_answer: scan.map_or(0, |scan| scan.used_in_answer),
+    }
+}
+
+/// The status a request's response reports in the `X-Weniq-Web-Search`
+/// header, or `None` when the request did not send the header.
+///
+/// With the header `on` the gate is `Search` or `Unavailable`
+/// ([`plan_web_search`]); `Search` without a declaration is the tool loop that
+/// defers the first declaration to the next user message. A marked history
+/// declares the tool even when its calls cannot run, which still reports
+/// `unavailable`: no search runs for this request.
+pub(crate) fn web_search_status(
+    header: WebSearchHeader,
+    plan: &WebSearchPlan,
+) -> Option<WebSearchStatus> {
+    match header {
+        WebSearchHeader::Absent => None,
+        WebSearchHeader::Off => Some(WebSearchStatus::Off),
+        WebSearchHeader::On => Some(match plan.gate {
+            ExecGate::Search if plan.declared => WebSearchStatus::On,
+            ExecGate::Search => WebSearchStatus::Deferred,
+            ExecGate::Unavailable | ExecGate::Disabled => WebSearchStatus::Unavailable,
+        }),
     }
 }
 
