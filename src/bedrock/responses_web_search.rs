@@ -590,6 +590,7 @@ impl LoopState {
         ctx.provider.assemble_parsed(
             &self.step_req,
             ctx.resolved,
+            ctx.request_id,
             &self.parsed,
             force_caching_off,
             ctx.lane == Lane::ToolSearch,

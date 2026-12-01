@@ -722,3 +722,97 @@ fn claude_fable_5_2_and_gpt_6_1_terra_entries() {
         .iter()
         .any(|a| a.from == "gpt-6.1-terra" && a.to == "global.openai.gpt-6.1-terra"));
 }
+
+#[test]
+fn reasoning_effort_map_parses_from_an_inline_table() {
+    let cfg = ModelCapabilityConfig::from_toml_str(
+        "[[model]]\nmatch = \"x.y\"\ncapabilities = [\"no_reasoning_with_tools\"]\n[model.params]\nreasoning_path = \"deepseek_string\"\nreasoning_effort_map = { medium = \"high\", minimal = \"none\" }\n",
+    )
+    .expect("config must parse");
+    let entry = cfg.entry_for_match("x.y").unwrap();
+    assert!(entry.has_capability(Capability::NoReasoningWithTools));
+    let map = entry
+        .params
+        .reasoning_effort_map
+        .as_ref()
+        .expect("reasoning_effort_map parsed");
+    assert_eq!(map.get("medium"), Some("high"));
+    assert_eq!(map.get("minimal"), Some("none"));
+    // A level the table leaves out has no mapping (it is sent verbatim).
+    assert_eq!(map.get("high"), None);
+    assert_eq!(map.get("not-an-effort"), None);
+}
+
+#[test]
+fn reasoning_effort_map_rejects_an_unknown_effort_name() {
+    let parsed = ModelCapabilityConfig::from_toml_str(
+        "[[model]]\nmatch = \"x.y\"\n[model.params]\nreasoning_effort_map = { mediun = \"high\" }\n",
+    );
+    assert!(
+        parsed.is_err(),
+        "a misspelled effort name must fail the parse"
+    );
+}
+
+/// Live 2026-12-01 (us-east-2 Converse) on GLM-5 / 4.7 / 4.7-Flash and
+/// DeepSeek V3.1 / V3.2: only `reasoning_config: "high"` turns thinking on,
+/// `none` / `low` / `medium` leave it off, and `minimal` / `xhigh` / `max` are
+/// 400s, so every effort that asks for reasoning is sent as `high`.
+#[test]
+fn deepseek_and_glm_entries_send_high_for_every_reasoning_effort() {
+    let cfg = load_project_config();
+    let pos = |m: &str| {
+        cfg.models
+            .iter()
+            .position(|e| e.match_pattern == m)
+            .unwrap_or_else(|| panic!("{m} entry must exist"))
+    };
+    // First substring match supplies params: V3.1 takes `deepseek.v3`'s and
+    // only adds a flag; GLM-5.3 must not take `zai.glm`'s.
+    assert!(pos("deepseek.v3") < pos("deepseek.v3-v1"));
+    assert!(pos("zai.glm-5.3") < pos("zai.glm"));
+
+    let high = || Some("high".to_string());
+    let expected = ReasoningEffortMap {
+        none: Some("none".to_string()),
+        minimal: Some("none".to_string()),
+        low: high(),
+        medium: high(),
+        high: high(),
+        xhigh: high(),
+        max: high(),
+    };
+    for m in ["deepseek.v3", "zai.glm"] {
+        let entry = cfg.entry_for_match(m).unwrap();
+        assert_eq!(
+            entry.params.reasoning_path,
+            Some(ReasoningPath::DeepseekString),
+            "{m}"
+        );
+        assert_eq!(
+            entry.params.reasoning_effort_map.as_ref(),
+            Some(&expected),
+            "{m}"
+        );
+    }
+
+    let v3_1 = cfg.entry_for_match("deepseek.v3-v1").unwrap();
+    assert_eq!(v3_1.capabilities, vec![Capability::NoReasoningWithTools]);
+    assert_eq!(v3_1.params, ModelParams::default());
+
+    let glm_5_3 = cfg.entry_for_match("zai.glm-5.3").unwrap();
+    assert_eq!(glm_5_3.params.reasoning_path, Some(ReasoningPath::None));
+    assert!(glm_5_3.params.reasoning_effort_map.is_none());
+}
+
+#[test]
+fn no_reasoning_with_tools_is_on_deepseek_v3_1_only() {
+    let cfg = load_project_config();
+    let flagged: Vec<&str> = cfg
+        .models
+        .iter()
+        .filter(|e| e.has_capability(Capability::NoReasoningWithTools))
+        .map(|e| e.match_pattern.as_str())
+        .collect();
+    assert_eq!(flagged, vec!["deepseek.v3-v1"]);
+}

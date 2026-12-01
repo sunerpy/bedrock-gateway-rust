@@ -80,7 +80,7 @@ use crate::bedrock::capsule::CapsuleRuntime;
 use crate::bedrock::client::{region_config_override, BedrockClients};
 use crate::bedrock::translate::{to_converse_args, ConverseArgs, ConverseExtras, ImageResolver};
 use crate::bedrock::{cache, reasoning, response, stream, tools};
-use crate::config::{AppSettings, RegionRoutingConfig};
+use crate::config::{AppSettings, Capability, RegionRoutingConfig};
 use crate::domain::{
     ChatProvider, ChatStream, ModelCapabilities, NormalizedChatRequest, RouteOverride,
 };
@@ -725,11 +725,29 @@ impl BedrockChatProvider {
                 OpenAiMessage::Tool { .. } => true,
                 _ => false,
             });
+        let tool_choice_none = matches!(
+            &chat.tool_choice,
+            crate::openai::schema::ToolChoice::String(choice) if choice == "none"
+        );
+        // A tool the model may call on this turn: declared, and `tool_choice`
+        // is not `none`. History tool calls alone offer nothing to call.
+        let offers_callable_tool =
+            chat.tools.as_ref().is_some_and(|tools| !tools.is_empty()) && !tool_choice_none;
         let capsule_encoder_on = self.capsule.encoder_enabled;
         let reasoning_outcome = match (
             chat.reasoning_effort,
             has_tool_context && caps.reasoning_path(resolved).requires_signature_replay(),
         ) {
+            (Some(_), _)
+                if offers_callable_tool && caps.has(resolved, Capability::NoReasoningWithTools) =>
+            {
+                tracing::debug!(
+                    request_id = %req.request_id,
+                    model = %resolved,
+                    "reasoning withheld for Chat tool request because the model does not call tools while thinking"
+                );
+                reasoning::ReasoningOutcome::default()
+            }
             (Some(effort), true) if capsule_encoder_on => {
                 tracing::debug!(
                     request_id = %req.request_id,
@@ -766,10 +784,6 @@ impl BedrockChatProvider {
         // Build a toolConfig from request tools + tool_choice. The llama skip is
         // computed HERE (composition layer) from the resolved model id.
         let skip_tool_choice = skip_tool_choice_for(resolved);
-        let tool_choice_none = matches!(
-            &chat.tool_choice,
-            crate::openai::schema::ToolChoice::String(choice) if choice == "none"
-        );
         let tool_config = match &chat.tools {
             // Bedrock has no `none` choice. Omitting toolConfig is the only
             // representation that prevents a fresh request selecting a tool.

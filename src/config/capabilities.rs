@@ -79,6 +79,13 @@ pub enum Capability {
     /// search: a conversation that already declared the tool keeps declaring
     /// it, so its replayed thinking stays valid.
     WebSearch,
+    /// This model does not call tools while it thinks. When a request declares
+    /// a tool the model may call (Chat: non-empty `tools` with `tool_choice`
+    /// other than `none`; Responses: a tool the gateway declares to Bedrock,
+    /// with `tool_choice` other than `none`), the gateway sends no reasoning
+    /// fields, so the model can call the tool. Requests without such a tool
+    /// keep the requested effort.
+    NoReasoningWithTools,
 }
 
 /// The strategy used to express reasoning/extended-thinking to Bedrock.
@@ -139,6 +146,51 @@ pub struct BudgetRatios {
     pub high: f32,
 }
 
+/// The string a model takes for each OpenAI reasoning effort, written in TOML
+/// as an inline table keyed by the effort name, e.g. `{ medium = "high" }`.
+///
+/// Used on every reasoning path that sends an effort string
+/// (`adaptive_thinking`, `deepseek_string`, `openai_effort`); a level the table
+/// leaves out is sent verbatim. The `budget_tokens` path sends a number and
+/// ignores the table. Unknown keys fail the parse, so a misspelled effort name
+/// cannot silently do nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReasoningEffortMap {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub none: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub medium: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhigh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<String>,
+}
+
+impl ReasoningEffortMap {
+    /// The string mapped for the OpenAI effort named `effort` (`none` ..
+    /// `max`), or `None` when the table leaves that level out.
+    #[must_use]
+    pub fn get(&self, effort: &str) -> Option<&str> {
+        match effort {
+            "none" => self.none.as_deref(),
+            "minimal" => self.minimal.as_deref(),
+            "low" => self.low.as_deref(),
+            "medium" => self.medium.as_deref(),
+            "high" => self.high.as_deref(),
+            "xhigh" => self.xhigh.as_deref(),
+            "max" => self.max.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 /// Per-model tunable parameters. All optional; `None` means "not specified for
 /// this entry" and the resolution layer falls back to defaults.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -168,6 +220,9 @@ pub struct ModelParams {
     pub default_max_tokens: Option<u32>,
     /// The reasoning strategy for this model.
     pub reasoning_path: Option<ReasoningPath>,
+    /// The string this model takes for each reasoning effort, on the paths
+    /// that send one. `None` sends every effort verbatim.
+    pub reasoning_effort_map: Option<ReasoningEffortMap>,
     /// Which backend serves this model's `/responses` requests. `None` means the
     /// default Bedrock Converse path; a value such as `"mantle"` routes the model
     /// to the bedrock-mantle OpenAI-compatible upstream instead. This is a CONFIG

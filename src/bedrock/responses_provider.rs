@@ -46,6 +46,7 @@ use crate::bedrock::provider::{
     build_sdk_inference_config, build_sdk_messages, build_sdk_output_config, build_sdk_system,
     build_sdk_tool_config, converse_output_to_json,
 };
+use crate::bedrock::reasoning::ReasoningOutcome;
 use crate::bedrock::responses_response::from_converse_output_to_responses_with_tools;
 use crate::bedrock::responses_stream::{
     converse_events, converse_stream_to_openai_responses, invoke_events,
@@ -212,10 +213,13 @@ impl BedrockResponsesProvider {
     /// tool and the search input items are translated (see
     /// [`crate::bedrock::responses_translate::to_responses_converse_input_with`]) and the tools loaded by
     /// `tool_search_output` items are collected for the Messages body.
+    ///
+    /// `request_id` only labels the assembly's log events.
     async fn assemble(
         &self,
         req: &ResponsesRequest,
         resolved: &str,
+        request_id: &str,
         force_caching_off: bool,
         tool_search: bool,
     ) -> Result<AssembledConverse, AppError> {
@@ -228,6 +232,7 @@ impl BedrockResponsesProvider {
         self.assemble_parsed(
             req,
             resolved,
+            request_id,
             &parsed,
             force_caching_off,
             tool_search,
@@ -239,10 +244,12 @@ impl BedrockResponsesProvider {
     /// loop parses the original input once and appends each step, then
     /// assembles every call from the result; `web_search` declares the
     /// synthetic tool.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn assemble_parsed(
         &self,
         req: &ResponsesRequest,
         resolved: &str,
+        request_id: &str,
         parsed: &ParsedInput,
         force_caching_off: bool,
         tool_search: bool,
@@ -253,7 +260,29 @@ impl BedrockResponsesProvider {
         let mut messages = finish_messages(parsed, resolved, caps);
         let mut system = Value::Array(parsed.system.clone());
 
-        let reasoning = reasoning_outcome(req, resolved, caps);
+        // toolConfig from the Responses flattened-function tools (the rejection
+        // matrix in to_responses_converse_input already vetoed built-in tools).
+        // Built before reasoning, which depends on whether it offers a tool.
+        let (mut tool_config, mut tool_registry) =
+            build_responses_tool_config_with_registry(req, tool_search, web_search)?;
+
+        // A tool the model may call on this turn: one declared to Bedrock
+        // (hosted tools without an equivalent never are) under a `tool_choice`
+        // other than `none`.
+        let offers_callable_tool = tool_config.is_some() && !tool_choice_is_none(req);
+        let reasoning = if offers_callable_tool
+            && req.reasoning.as_ref().is_some_and(|r| r.effort.is_some())
+            && caps.has(resolved, Capability::NoReasoningWithTools)
+        {
+            tracing::debug!(
+                request_id = %request_id,
+                model = %resolved,
+                "reasoning withheld for Responses tool request because the model does not call tools while thinking"
+            );
+            ReasoningOutcome::default()
+        } else {
+            reasoning_outcome(req, resolved, caps)
+        };
 
         // inferenceConfig: maxTokens (reasoning side-signal wins) + temperature /
         // topP. Models declaring DropSamplingParams reject both fields; reasoning
@@ -289,10 +318,6 @@ impl BedrockResponsesProvider {
             Some(Value::Object(additional))
         };
 
-        // toolConfig from the Responses flattened-function tools (the rejection
-        // matrix in to_responses_converse_input already vetoed built-in tools).
-        let (mut tool_config, mut tool_registry) =
-            build_responses_tool_config_with_registry(req, tool_search, web_search)?;
         let searched_tools = if tool_search {
             collect_searched_tools(req)?
         } else {
@@ -686,10 +711,7 @@ fn build_responses_tool_config_with_registry(
     if specs.is_empty() {
         return Ok((None, registry));
     }
-    if matches!(
-        &req.tool_choice,
-        Some(ResponsesToolChoice::String(choice)) if choice == "none"
-    ) {
+    if tool_choice_is_none(req) {
         if tool_search {
             return Ok((
                 Some(json!({ "tools": specs, "toolChoice": { "none": {} } })),
@@ -759,6 +781,14 @@ fn build_responses_tool_config_with_registry(
     Ok((Some(config), registry))
 }
 
+/// Whether the request's `tool_choice` is `"none"`.
+fn tool_choice_is_none(req: &ResponsesRequest) -> bool {
+    matches!(
+        &req.tool_choice,
+        Some(ResponsesToolChoice::String(choice)) if choice == "none"
+    )
+}
+
 #[cfg(test)]
 fn build_responses_tool_config(req: &ResponsesRequest) -> Option<Value> {
     build_responses_tool_config_with_registry(req, false, false)
@@ -817,7 +847,9 @@ impl ResponsesProvider for BedrockResponsesProvider {
         }
 
         if self.uses_tool_search(&req.request, resolved) {
-            let assembled = self.assemble(&req.request, resolved, false, true).await?;
+            let assembled = self
+                .assemble(&req.request, resolved, &req.request_id, false, true)
+                .await?;
             let body = self.messages_body(resolved, &assembled)?;
             let output = self.send_invoke(request_model, body).await?;
             let converse = messages_response_to_converse_output(&output)?;
@@ -830,7 +862,9 @@ impl ResponsesProvider for BedrockResponsesProvider {
             );
         }
 
-        let assembled = self.assemble(&req.request, resolved, false, false).await?;
+        let assembled = self
+            .assemble(&req.request, resolved, &req.request_id, false, false)
+            .await?;
         let normalized = normalize_for_match(resolved);
 
         let output = send_with_cache_strip_retry(
@@ -840,7 +874,7 @@ impl ResponsesProvider for BedrockResponsesProvider {
             || self.send_converse(request_model, &assembled),
             || async {
                 let retry = self
-                    .assemble(&req.request, resolved, true, false)
+                    .assemble(&req.request, resolved, &req.request_id, true, false)
                     .await
                     .map_err(SendError::App)?;
                 self.send_converse(request_model, &retry).await
@@ -886,7 +920,9 @@ impl ResponsesProvider for BedrockResponsesProvider {
         }
 
         if self.uses_tool_search(&req.request, resolved) {
-            let assembled = self.assemble(&req.request, resolved, false, true).await?;
+            let assembled = self
+                .assemble(&req.request, resolved, &req.request_id, false, true)
+                .await?;
             let body = self.messages_body(resolved, &assembled)?;
             let output = self.send_invoke_stream(request_model, body).await?;
             return Ok(invoke_stream_to_openai_responses(
@@ -899,7 +935,9 @@ impl ResponsesProvider for BedrockResponsesProvider {
             ));
         }
 
-        let assembled = self.assemble(&req.request, resolved, false, false).await?;
+        let assembled = self
+            .assemble(&req.request, resolved, &req.request_id, false, false)
+            .await?;
         let normalized = normalize_for_match(resolved);
 
         let output = send_with_cache_strip_retry(
@@ -909,7 +947,7 @@ impl ResponsesProvider for BedrockResponsesProvider {
             || self.send_converse_stream(request_model, &assembled),
             || async {
                 let retry = self
-                    .assemble(&req.request, resolved, true, false)
+                    .assemble(&req.request, resolved, &req.request_id, true, false)
                     .await
                     .map_err(SendError::App)?;
                 self.send_converse_stream(request_model, &retry).await

@@ -14,6 +14,7 @@ struct StubCaps {
     path: ReasoningPath,
     ratios: Option<BudgetRatios>,
     min_budget: Option<u32>,
+    effort_map: Option<crate::config::ReasoningEffortMap>,
 }
 
 impl StubCaps {
@@ -22,6 +23,7 @@ impl StubCaps {
             path,
             ratios,
             min_budget: None,
+            effort_map: None,
         }
     }
 
@@ -34,6 +36,16 @@ impl StubCaps {
             path,
             ratios,
             min_budget,
+            effort_map: None,
+        }
+    }
+
+    fn with_effort_map(path: ReasoningPath, effort_map: crate::config::ReasoningEffortMap) -> Self {
+        Self {
+            path,
+            ratios: Some(TEST_RATIOS),
+            min_budget: None,
+            effort_map: Some(effort_map),
         }
     }
 }
@@ -65,6 +77,9 @@ impl ModelCapabilities for StubCaps {
     }
     fn reasoning_path(&self, _model: &str) -> ReasoningPath {
         self.path
+    }
+    fn reasoning_effort_map(&self, _model: &str) -> Option<crate::config::ReasoningEffortMap> {
+        self.effort_map.clone()
     }
     fn responses_backend(&self, _model: &str) -> crate::domain::ResponsesBackend {
         crate::domain::ResponsesBackend::Converse
@@ -307,6 +322,142 @@ fn none_path_emits_nothing() {
     assert_eq!(outcome.max_tokens, None);
     assert!(!outcome.drop_top_p);
     assert!(outcome.is_empty());
+}
+
+// -- reasoning_effort_map ------------------------------------------------
+
+const ALL_EFFORTS: [ReasoningEffort; 7] = [
+    ReasoningEffort::None,
+    ReasoningEffort::Minimal,
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::Xhigh,
+    ReasoningEffort::Max,
+];
+
+/// The three paths that send an effort string.
+const STRING_PATHS: [ReasoningPath; 3] = [
+    ReasoningPath::AdaptiveThinking,
+    ReasoningPath::DeepseekString,
+    ReasoningPath::OpenaiEffort,
+];
+
+/// A thinking switch: `none` / `minimal` off, every other effort `high`.
+fn switch_map() -> crate::config::ReasoningEffortMap {
+    let wire = |s: &str| Some(s.to_string());
+    crate::config::ReasoningEffortMap {
+        none: wire("none"),
+        minimal: wire("none"),
+        low: wire("high"),
+        medium: wire("high"),
+        high: wire("high"),
+        xhigh: wire("high"),
+        max: wire("high"),
+    }
+}
+
+/// The effort string `outcome` sends on `path`.
+fn sent_effort(path: ReasoningPath, outcome: &ReasoningOutcome) -> Value {
+    let fields = &outcome.additional_model_request_fields;
+    match path {
+        ReasoningPath::AdaptiveThinking => fields["output_config"]["effort"].clone(),
+        ReasoningPath::DeepseekString => fields["reasoning_config"].clone(),
+        ReasoningPath::OpenaiEffort => fields["reasoning"]["effort"].clone(),
+        other => panic!("{other:?} sends no effort string"),
+    }
+}
+
+#[test]
+fn effort_map_rewrites_the_effort_on_every_string_path() {
+    for path in STRING_PATHS {
+        let caps = StubCaps::with_effort_map(path, switch_map());
+        for effort in ALL_EFFORTS {
+            let outcome = build_reasoning_config("m", effort, Some(1000), None, &caps);
+            let wire = match effort {
+                ReasoningEffort::None | ReasoningEffort::Minimal => "none",
+                _ => "high",
+            };
+            assert_eq!(
+                sent_effort(path, &outcome),
+                Value::String(wire.to_string()),
+                "{path:?} {effort:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn effort_map_changes_only_the_effort_string() {
+    // `medium` mapped to `high` builds exactly what a verbatim `high` builds:
+    // the thinking block, maxTokens and the topP drop are untouched.
+    for path in STRING_PATHS {
+        let mapped = build_reasoning_config(
+            "m",
+            ReasoningEffort::Medium,
+            Some(4096),
+            Some(8192),
+            &StubCaps::with_effort_map(path, switch_map()),
+        );
+        let verbatim = build_reasoning_config(
+            "m",
+            ReasoningEffort::High,
+            Some(4096),
+            Some(8192),
+            &StubCaps::new(path, Some(TEST_RATIOS)),
+        );
+        assert_eq!(mapped, verbatim, "{path:?}");
+    }
+}
+
+#[test]
+fn effort_map_leaves_unmapped_levels_verbatim() {
+    let partial = crate::config::ReasoningEffortMap {
+        medium: Some("high".to_string()),
+        ..Default::default()
+    };
+    let caps = StubCaps::with_effort_map(ReasoningPath::DeepseekString, partial);
+    for (effort, wire) in [
+        (ReasoningEffort::Low, "low"),
+        (ReasoningEffort::Medium, "high"),
+        (ReasoningEffort::High, "high"),
+        (ReasoningEffort::Max, "max"),
+    ] {
+        let outcome = build_reasoning_config("m", effort, None, None, &caps);
+        assert_eq!(
+            sent_effort(ReasoningPath::DeepseekString, &outcome),
+            Value::String(wire.to_string()),
+            "{effort:?}"
+        );
+    }
+}
+
+#[test]
+fn effort_map_does_not_touch_the_budget_path() {
+    let with_map = StubCaps::with_effort_map(ReasoningPath::BudgetTokens, switch_map());
+    let without = StubCaps::new(ReasoningPath::BudgetTokens, Some(TEST_RATIOS));
+    for effort in ALL_EFFORTS {
+        assert_eq!(
+            build_reasoning_config("m", effort, Some(10000), None, &with_map),
+            build_reasoning_config("m", effort, Some(10000), None, &without),
+            "{effort:?}"
+        );
+    }
+}
+
+#[test]
+fn absent_map_sends_every_effort_verbatim_on_the_string_paths() {
+    for path in STRING_PATHS {
+        let caps = StubCaps::new(path, None);
+        for effort in ALL_EFFORTS {
+            let outcome = build_reasoning_config("m", effort, Some(1000), None, &caps);
+            assert_eq!(
+                sent_effort(path, &outcome),
+                Value::String(effort_str(effort).to_string()),
+                "{path:?} {effort:?}"
+            );
+        }
+    }
 }
 
 // -- Budget math helper (direct) ---------------------------------------

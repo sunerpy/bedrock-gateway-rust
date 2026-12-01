@@ -99,6 +99,7 @@ max_tokens = 8192
 context_window = 200000
 # cache_min_tokens = 1024        # presence enables prompt caching
 # reasoning_path = "BudgetTokens"
+# reasoning_effort_map = { medium = "high" }  # effort name → string the model takes; unlisted levels verbatim
 # responses_backend = "mantle"   # /responses via mantle upstream
 # chat_backend = "mantle"        # /chat/completions via mantle upstream (raw)
 # chat_backend = "responses"     # /chat/completions via the Responses adapter

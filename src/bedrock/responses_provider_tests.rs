@@ -232,7 +232,7 @@ async fn responses_assemble_synthesizes_toolconfig_for_continuation() {
     req.input = continuation_input("get_weather");
 
     let assembled = provider
-        .assemble(&req, "resolved", false, false)
+        .assemble(&req, "resolved", "req-test", false, false)
         .await
         .expect("assemble continuation request");
 
@@ -255,7 +255,7 @@ async fn responses_assemble_real_tools_unchanged() {
     }]);
 
     let assembled = provider
-        .assemble(&req, "resolved", false, false)
+        .assemble(&req, "resolved", "req-test", false, false)
         .await
         .expect("assemble request with declared tools");
 
@@ -274,7 +274,13 @@ async fn responses_assemble_drops_sampling_params_for_capability_model() {
     req.top_p = Some(0.9);
 
     let assembled = provider
-        .assemble(&req, "us.vendor.drop-sampling-model-v1", false, false)
+        .assemble(
+            &req,
+            "us.vendor.drop-sampling-model-v1",
+            "req-test",
+            false,
+            false,
+        )
         .await
         .expect("assemble capability model request");
 
@@ -290,7 +296,7 @@ async fn responses_assemble_preserves_sampling_params_without_capability() {
     req.top_p = Some(0.9);
 
     let assembled = provider
-        .assemble(&req, "us.vendor.regular-model-v1", false, false)
+        .assemble(&req, "us.vendor.regular-model-v1", "req-test", false, false)
         .await
         .expect("assemble regular model request");
 
@@ -312,7 +318,13 @@ async fn responses_assemble_reasoning_still_drops_top_p_independently() {
         Some(serde_json::from_value(json!({ "effort": "high" })).expect("reasoning request"));
 
     let assembled = provider
-        .assemble(&req, "us.vendor.reasoning-model-v1", false, false)
+        .assemble(
+            &req,
+            "us.vendor.reasoning-model-v1",
+            "req-test",
+            false,
+            false,
+        )
         .await
         .expect("assemble reasoning request");
 
@@ -425,7 +437,7 @@ async fn responses_assemble_emits_output_config_for_text_format() {
     );
 
     let assembled = provider
-        .assemble(&req, "global.openai.gpt-6.1-sol", false, false)
+        .assemble(&req, "global.openai.gpt-6.1-sol", "req-test", false, false)
         .await
         .expect("assemble");
 
@@ -457,7 +469,13 @@ async fn responses_assemble_sends_text_format_for_claude_5_5() {
     );
 
     let assembled = provider
-        .assemble(&req, "global.anthropic.claude-opus-5-5", false, false)
+        .assemble(
+            &req,
+            "global.anthropic.claude-opus-5-5",
+            "req-test",
+            false,
+            false,
+        )
         .await
         .expect("assemble");
     let oc = assembled.output_config.expect("outputConfig sent");
@@ -473,10 +491,136 @@ async fn responses_assemble_without_text_format_sends_no_output_config() {
     let provider = test_provider_with_config(false, project_capability_config()).await;
     let req = base_request();
     let assembled = provider
-        .assemble(&req, "global.anthropic.claude-sonnet-4-6", false, false)
+        .assemble(
+            &req,
+            "global.anthropic.claude-sonnet-4-6",
+            "req-test",
+            false,
+            false,
+        )
         .await
         .expect("assemble");
     assert!(assembled.output_config.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Reasoning effort from config/models.toml (DeepSeek, GLM)
+// ---------------------------------------------------------------------------
+
+fn weather_function_tool() -> ResponsesTool {
+    ResponsesTool::Function {
+        name: "get_weather".to_string(),
+        description: Some("Get weather".to_string()),
+        parameters: Some(json!({ "type": "object", "properties": {} })),
+        strict: None,
+    }
+}
+
+/// A request to `model` asking for `effort`, with `tools`.
+fn effort_request(
+    model: &str,
+    effort: &str,
+    tools: Option<Vec<ResponsesTool>>,
+) -> ResponsesRequest {
+    let mut req = base_request();
+    req.model = model.to_string();
+    req.reasoning =
+        Some(serde_json::from_value(json!({ "effort": effort })).expect("reasoning request"));
+    req.tools = tools;
+    req
+}
+
+/// The `additionalModelRequestFields` the Responses assembly sends for `req`.
+async fn assembled_reasoning(req: &ResponsesRequest) -> Option<Value> {
+    let provider = test_provider_with_config(false, project_capability_config()).await;
+    provider
+        .assemble(req, &req.model, "req-test", false, false)
+        .await
+        .expect("assemble")
+        .additional_fields
+}
+
+#[tokio::test]
+async fn responses_assemble_sends_high_for_deepseek_v3_2_medium_with_tools() {
+    // Live 2026-12-01: DeepSeek thinks only on "high"; V3.2 calls tools while
+    // thinking.
+    let req = effort_request(
+        "deepseek.v3.2",
+        "medium",
+        Some(vec![weather_function_tool()]),
+    );
+    assert_eq!(
+        assembled_reasoning(&req).await,
+        Some(json!({ "reasoning_config": "high" }))
+    );
+}
+
+#[tokio::test]
+async fn responses_assemble_withholds_deepseek_v3_1_reasoning_when_a_tool_is_callable() {
+    // Live 2026-12-01: V3.1 with thinking on answers without calling any tool.
+    let provider = test_provider_with_config(false, project_capability_config()).await;
+    for model in ["deepseek.v3-v1:0", "us.deepseek.v3-v1:0"] {
+        let req = effort_request(model, "high", Some(vec![weather_function_tool()]));
+        let assembled = provider
+            .assemble(&req, model, "req-test", false, false)
+            .await
+            .expect("assemble");
+
+        assert!(assembled.additional_fields.is_none(), "{model}");
+        assert!(
+            assembled.tool_config.is_some(),
+            "{model}: the tool is still declared"
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_assemble_keeps_deepseek_v3_1_reasoning_without_a_callable_tool() {
+    let expected = Some(json!({ "reasoning_config": "high" }));
+
+    let no_tools = effort_request("deepseek.v3-v1:0", "medium", None);
+    assert_eq!(assembled_reasoning(&no_tools).await, expected);
+
+    // A hosted tool without a Bedrock equivalent is dropped, never declared.
+    let hosted_only = effort_request(
+        "deepseek.v3-v1:0",
+        "medium",
+        Some(vec![serde_json::from_value(
+            json!({ "type": "web_search" }),
+        )
+        .unwrap()]),
+    );
+    assert_eq!(assembled_reasoning(&hosted_only).await, expected);
+
+    let mut choice_none = effort_request(
+        "deepseek.v3-v1:0",
+        "medium",
+        Some(vec![weather_function_tool()]),
+    );
+    choice_none.tool_choice = Some(ResponsesToolChoice::String("none".to_string()));
+    assert_eq!(assembled_reasoning(&choice_none).await, expected);
+}
+
+#[tokio::test]
+async fn responses_assemble_maps_glm_effort_to_its_thinking_switch() {
+    // Live 2026-12-01: GLM takes DeepSeek's bare string and thinks only on
+    // "high".
+    for (model, effort, wire) in [
+        ("zai.glm-5", "xhigh", "high"),
+        ("us.zai.glm-4.7", "low", "high"),
+        ("zai.glm-4.7-flash", "max", "high"),
+        ("zai.glm-5", "none", "none"),
+        ("zai.glm-5", "minimal", "none"),
+    ] {
+        let req = effort_request(model, effort, Some(vec![weather_function_tool()]));
+        assert_eq!(
+            assembled_reasoning(&req).await,
+            Some(json!({ "reasoning_config": wire })),
+            "{model} {effort}"
+        );
+    }
+    let glm_5_3 = effort_request("global.zai.glm-5.3", "high", None);
+    assert!(assembled_reasoning(&glm_5_3).await.is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -523,7 +667,7 @@ async fn tool_search_body(
 ) -> (Value, ResponsesToolRegistry) {
     assert!(provider.uses_tool_search(req, TOOL_SEARCH_MODEL));
     let assembled = provider
-        .assemble(req, TOOL_SEARCH_MODEL, false, true)
+        .assemble(req, TOOL_SEARCH_MODEL, "req-test", false, true)
         .await
         .expect("assemble");
     let body = provider
@@ -796,7 +940,13 @@ async fn tool_search_lane_selection() {
 async fn converse_path_unchanged_for_tool_search_items() {
     let provider = tool_search_provider().await;
     let assembled = provider
-        .assemble(&golden("request-1"), TOOL_SEARCH_MODEL, false, false)
+        .assemble(
+            &golden("request-1"),
+            TOOL_SEARCH_MODEL,
+            "req-test",
+            false,
+            false,
+        )
         .await
         .unwrap();
     let names: Vec<String> = assembled.tool_config.as_ref().unwrap()["tools"]
@@ -810,7 +960,13 @@ async fn converse_path_unchanged_for_tool_search_items() {
     assert!(!names.iter().any(|n| n == "tool_search"));
 
     let err = provider
-        .assemble(&golden("request-2"), TOOL_SEARCH_MODEL, false, false)
+        .assemble(
+            &golden("request-2"),
+            TOOL_SEARCH_MODEL,
+            "req-test",
+            false,
+            false,
+        )
         .await
         .err()
         .expect("search items are rejected on Converse");
@@ -861,7 +1017,7 @@ async fn tool_search_preflight_rejections() {
     // A top-level function loaded by search keeps its bare name, so it collides
     // with the declared `get_goal`: 400 before the call.
     let assembled = provider
-        .assemble(&req, TOOL_SEARCH_MODEL, false, true)
+        .assemble(&req, TOOL_SEARCH_MODEL, "req-test", false, true)
         .await
         .unwrap();
     let err = provider
@@ -886,7 +1042,7 @@ async fn tool_search_preflight_rejections() {
         }
     }
     let assembled = provider
-        .assemble(&req, TOOL_SEARCH_MODEL, false, true)
+        .assemble(&req, TOOL_SEARCH_MODEL, "req-test", false, true)
         .await
         .unwrap();
     let err = provider
@@ -910,7 +1066,7 @@ async fn tool_search_preflight_rejections() {
         }
     }
     let assembled = provider
-        .assemble(&req, TOOL_SEARCH_MODEL, false, true)
+        .assemble(&req, TOOL_SEARCH_MODEL, "req-test", false, true)
         .await
         .unwrap();
     let err = provider
@@ -1015,7 +1171,7 @@ async fn tool_search_top_level_function_round_trips_bare_name() {
         namespace: Some("x".to_string()),
     }]);
     let assembled = provider
-        .assemble(&converse, TOOL_SEARCH_MODEL, false, false)
+        .assemble(&converse, TOOL_SEARCH_MODEL, "req-test", false, false)
         .await
         .unwrap();
     assert_eq!(
@@ -1140,7 +1296,10 @@ async fn undeclared_requests_keep_todays_bytes() {
             let key = format!("{name}/tool_search={tool_search}");
             let recorded = &expected["assembled"][&key];
             assert!(!recorded.is_null(), "no recording for {key}");
-            match with_backend.assemble(req, model, false, tool_search).await {
+            match with_backend
+                .assemble(req, model, "req-test", false, tool_search)
+                .await
+            {
                 Ok(assembled) => {
                     assert_eq!(&assembled_snapshot(&assembled), recorded, "{key}");
                     if tool_search {

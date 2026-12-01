@@ -3658,7 +3658,7 @@ async fn live_l6_mixed_history_alignment() {
     .await
     .unwrap();
     let assembled = provider
-        .assemble_parsed(&request, SONNET, &parsed, true, false, true)
+        .assemble_parsed(&request, SONNET, "req-test", &parsed, true, false, true)
         .unwrap();
     let mut messages = assembled.messages.clone();
     let last = messages.as_array_mut().unwrap().last_mut().unwrap();

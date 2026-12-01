@@ -259,6 +259,13 @@ async fn translation_reasoning_deepseek_string() {
     run_translation("reasoning_deepseek_string").await;
 }
 
+/// GLM takes DeepSeek's bare-string switch, and its `reasoning_effort_map`
+/// sends `medium` as `high`, the only value that turns thinking on.
+#[tokio::test]
+async fn translation_reasoning_glm_string() {
+    run_translation("reasoning_glm_string").await;
+}
+
 #[tokio::test]
 async fn translation_reasoning_openai_effort_strict_schema() {
     run_translation("reasoning_openai_effort_strict_schema").await;

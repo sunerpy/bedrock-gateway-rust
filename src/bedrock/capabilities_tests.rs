@@ -848,3 +848,75 @@ fn replace_profiles_swaps_the_map_for_every_clone() {
         "global.vendor.new"
     );
 }
+
+/// The effort map GLM and DeepSeek resolve to: thinking is a switch that only
+/// `"high"` turns on (live 2026-12-01).
+const STRING_SWITCH_EFFORTS: [(&str, &str); 7] = [
+    ("none", "none"),
+    ("minimal", "none"),
+    ("low", "high"),
+    ("medium", "high"),
+    ("high", "high"),
+    ("xhigh", "high"),
+    ("max", "high"),
+];
+
+#[test]
+fn glm_and_deepseek_resolve_the_string_path_and_effort_map() {
+    let c = caps();
+    for id in [
+        "zai.glm-5",
+        "us.zai.glm-5",
+        "zai.glm-4.7",
+        "zai.glm-4.7-flash",
+        "deepseek.v3.2",
+        "deepseek.v3-v1:0",
+        FULL_DEEPSEEK_V3,
+    ] {
+        assert_eq!(c.reasoning_path(id), ReasoningPath::DeepseekString, "{id}");
+        let map = c
+            .reasoning_effort_map(id)
+            .unwrap_or_else(|| panic!("{id} must resolve an effort map"));
+        for (effort, wire) in STRING_SWITCH_EFFORTS {
+            assert_eq!(map.get(effort), Some(wire), "{id} {effort}");
+        }
+    }
+}
+
+#[test]
+fn glm_5_3_resolves_no_reasoning_and_no_effort_map() {
+    // Its own entry precedes `zai.glm`, which would otherwise match it.
+    let c = caps();
+    for id in ["global.zai.glm-5.3", "us.zai.glm-5.3", "zai.glm-5.3"] {
+        assert_eq!(c.reasoning_path(id), ReasoningPath::None, "{id}");
+        assert!(c.reasoning_effort_map(id).is_none(), "{id}");
+    }
+}
+
+#[test]
+fn no_reasoning_with_tools_reaches_deepseek_v3_1_only() {
+    let c = caps();
+    assert!(c.has(FULL_DEEPSEEK_V3, Capability::NoReasoningWithTools));
+    assert!(c.has("deepseek.v3-v1:0", Capability::NoReasoningWithTools));
+    for id in [
+        "deepseek.v3.2",
+        "us.deepseek.v3.2",
+        "zai.glm-5",
+        FULL_OPUS_5,
+    ] {
+        assert!(!c.has(id, Capability::NoReasoningWithTools), "{id}");
+    }
+}
+
+#[test]
+fn models_without_a_configured_map_resolve_none() {
+    let c = caps();
+    for id in [
+        "some.unknown.model-v1:0",
+        FULL_OPUS_4_8,
+        FULL_SONNET_4_5,
+        "global.openai.gpt-6.1-sol",
+    ] {
+        assert!(c.reasoning_effort_map(id).is_none(), "{id}");
+    }
+}

@@ -14,8 +14,9 @@
 //! capabilities, region routing, and embedding body codec.
 //!
 //! DE-HARDCODING CONTRACT: no model IDs, AWS SDK types, or model-specific logic
-//! appear here. `Capability`, `BudgetRatios`, `RouteOverride`, and
-//! `ReasoningPath` are re-exported from `crate::config` rather than redefined.
+//! appear here. `Capability`, `BudgetRatios`, `RouteOverride`,
+//! `ReasoningPath`, and `ReasoningEffortMap` are re-exported from
+//! `crate::config` rather than redefined.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -29,7 +30,9 @@ use crate::openai::schema::{
     ChatRequest, ChatResponse, ChatStreamResponse, EmbeddingsRequest, EmbeddingsResponse,
 };
 
-pub use crate::config::{BudgetRatios, Capability, ReasoningPath, RouteOverride};
+pub use crate::config::{
+    BudgetRatios, Capability, ReasoningEffortMap, ReasoningPath, RouteOverride,
+};
 
 /// Which upstream backend serves a model's Responses-API requests.
 ///
@@ -393,6 +396,12 @@ pub trait ModelCapabilities: Send + Sync {
 
     /// The reasoning/extended-thinking strategy for this model.
     fn reasoning_path(&self, model: &str) -> ReasoningPath;
+
+    /// The string this model takes for each reasoning effort, if configured
+    /// (`params.reasoning_effort_map`). `None` sends every effort verbatim.
+    fn reasoning_effort_map(&self, _model: &str) -> Option<ReasoningEffortMap> {
+        None
+    }
 
     /// Which upstream backend serves this model's Responses-API requests.
     /// Defaults to [`ResponsesBackend::Converse`] for every model that does not

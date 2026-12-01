@@ -74,11 +74,17 @@ The gateway turns the effort into the form the model takes:
 | Claude Opus 4.6 and later, Sonnet 5 and later, Haiku 5.5, Fable | adaptive thinking with that effort           |
 | GPT-6.x                                           | `reasoning.effort`                                          |
 | GPT-5.x and gpt-oss                               | the request as the client sent it                           |
-| DeepSeek V3                                       | the effort as a string                                      |
+| DeepSeek V3.1 and V3.2, GLM-5, GLM-4.7            | `high` for `low` and above, `none` for `none` and `minimal` |
+| GLM-5.3                                           | nothing; the model thinks at its default                    |
 
 For a thinking budget, `low` is 30 percent of `max_tokens`, `medium` 60 percent and higher values one token less than
 `max_tokens`, never below 1,024 tokens. When the budget leaves too little room for the answer, the gateway raises
 `max_tokens` for Bedrock.
+
+DeepSeek and GLM think only when they receive `high`, and Bedrock rejects `minimal`, `xhigh` and `max` for them, so
+the gateway sends `high` for every effort that asks for reasoning. GLM-5.3 always thinks; its effort setting has not
+been verified on Bedrock, so the gateway sends none. The per-model strings live in `config/models.toml`
+(`reasoning_effort_map`).
 
 ### Where the reasoning appears
 
@@ -97,3 +103,7 @@ When a model reasons and then calls a tool, the next request has to carry that r
 The Responses API does this with its `reasoning` items. On Chat Completions the gateway can do it inside the tool
 call's ID when you give it a signing key; see
 [Reasoning across tool calls](configuration.md#reasoning-across-tool-calls).
+
+DeepSeek V3.1 does not call tools while it thinks; with reasoning on it answers instead. When a request offers it a
+tool to call (tools declared and `tool_choice` other than `none`), the gateway sends no reasoning, so the model can
+call the tool. Other models, DeepSeek V3.2 included, keep their reasoning.
