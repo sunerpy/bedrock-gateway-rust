@@ -504,7 +504,7 @@ pub(crate) enum ResponsesToolKind {
     /// `tool_search_call` output item.
     ToolSearch,
     /// The gateway-executed synthetic web search tool (plan C2): the gateway
-    /// runs Claude's call itself and reports it as a `web_search_call` item.
+    /// runs the model's call itself and reports it as a `web_search_call` item.
     WebSearch,
 }
 

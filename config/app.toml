@@ -45,8 +45,8 @@ responses_stream_idle_timeout_secs = 180 # max silence between Bedrock Responses
 model_catalog_refresh_secs = 3600 # re-list the Bedrock model catalog this often so new models appear without a restart; 0 = boot only
 aws_max_retry_attempts = 8 # how many times to retry a request on transient (throttling/5xx) failures
 
-# Web Search for Claude on /responses (Optional)
-# ==============================================
+# Web Search on /responses (Optional)
+# ===================================
 # Off unless set. With a backend set, the gateway runs web searches for
 # requests that send X-Weniq-Web-Search: on, on models with the web_search
 # capability (config/models.toml). AgentCore calls are signed with the SigV4

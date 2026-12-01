@@ -3317,17 +3317,19 @@ async fn cache_strip_retry_on_continuation() {
 /// DeepSeek V3.2's tool-call marker (U+FF5C FULLWIDTH VERTICAL LINE).
 const DSML_MARKER: &str = "<\u{ff5c}DSML\u{ff5c}function_calls";
 
-/// A provider on the shipped registry, where DeepSeek may also run the
-/// gateway's web search (the shipped flag is on Claude only).
+/// A provider on the shipped registry, whose `deepseek.v3` entry carries the
+/// `web_search` capability.
 fn deepseek_search_provider(search: &Arc<FakeSearch>) -> BedrockResponsesProvider {
-    let mut config = ModelCapabilityConfig::load("config/models.toml").expect("config/models.toml");
-    config
-        .models
-        .iter_mut()
-        .find(|entry| entry.match_pattern == "deepseek.v3")
-        .expect("deepseek.v3 entry")
-        .capabilities
-        .push(crate::config::Capability::WebSearch);
+    let config = ModelCapabilityConfig::load("config/models.toml").expect("config/models.toml");
+    assert!(
+        config
+            .models
+            .iter()
+            .find(|entry| entry.match_pattern == "deepseek.v3")
+            .expect("deepseek.v3 entry")
+            .has_capability(crate::config::Capability::WebSearch),
+        "the shipped deepseek.v3 entry runs web search"
+    );
     BedrockResponsesProvider::new(
         BedrockClients::new(&offline_sdk_config(None)),
         Arc::new(ConfigModelCapabilities::new(config)),

@@ -980,3 +980,34 @@ fn trailing_text_artifacts_come_from_the_first_matching_entry() {
         assert!(c.trailing_text_artifacts(id).is_empty(), "{id}");
     }
 }
+
+/// Web search runs for the open-weight models checked live on 2026-12-01 and
+/// for every id that resolves to their entries, and stays off MiniMax and on
+/// Claude Sonnet 5.
+#[test]
+fn web_search_capability_covers_the_verified_open_weight_models() {
+    let caps = ConfigModelCapabilities::new(
+        crate::config::ModelCapabilityConfig::load("config/models.toml")
+            .expect("config/models.toml loads"),
+    );
+    for id in [
+        "zai.glm-5",
+        "zai.glm-4.7",
+        "zai.glm-4.7-flash",
+        "global.moonshotai.kimi-k3",
+        "us.moonshotai.kimi-k3.1",
+        "deepseek.v3.2",
+        "deepseek.v3-v1:0",
+        "global.anthropic.claude-sonnet-5-5",
+    ] {
+        assert!(caps.has(id, Capability::WebSearch), "{id}");
+    }
+    for id in [
+        "minimax.minimax-m2.5",
+        "global.anthropic.claude-sonnet-5",
+        "qwen.qwen3-32b-v1:0",
+        "moonshotai.kimi-k2.5",
+    ] {
+        assert!(!caps.has(id, Capability::WebSearch), "{id}");
+    }
+}

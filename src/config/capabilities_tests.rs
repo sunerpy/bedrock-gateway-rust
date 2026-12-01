@@ -124,10 +124,12 @@ fn web_search_capability_parses() {
 }
 
 #[test]
-fn web_search_flag_is_on_the_claude_5_5_entries_only() {
+fn web_search_flag_is_on_the_verified_entries_only() {
     // Flags are a union over every matching entry, and `claude-sonnet-5` is a
     // substring of `claude-sonnet-5-5`: a flag on a 5 entry would reach 5 and
     // 5.5 alike. Carrying it on the 5.5 entries keeps it off Sonnet/Opus 5.
+    // The open-weight entries carry it after the live check of 2026-12-01;
+    // MiniMax M2.x does not (it searched until the per-answer limit).
     let cfg = load_project_config();
     let mut flagged: Vec<&str> = cfg
         .models
@@ -136,7 +138,16 @@ fn web_search_flag_is_on_the_claude_5_5_entries_only() {
         .map(|e| e.match_pattern.as_str())
         .collect();
     flagged.sort_unstable();
-    assert_eq!(flagged, vec!["claude-opus-5-5", "claude-sonnet-5-5"]);
+    assert_eq!(
+        flagged,
+        vec![
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "deepseek.v3",
+            "moonshotai.kimi-k3",
+            "zai.glm",
+        ]
+    );
 }
 
 #[test]

@@ -43,7 +43,8 @@ The compatibility contract is:
 4. Silently omit server-hosted and unknown tools that Converse cannot execute;
    Codex may bundle them with real client tools, so rejecting the entire request
    would interrupt an otherwise valid agent turn. The one hosted tool the
-   gateway runs itself is web search for Claude, and only on a request that
+   gateway runs itself is web search, for models with the `web_search`
+   capability, and only on a request that
    declares it through the `X-Weniq-Web-Search` header or its own history (see
    "Responses web search (gateway-executed)" below); the body's hosted
    `web_search` tool is still omitted.
@@ -310,7 +311,7 @@ strips prompt caching and retries: its cache points are gateway-generated.
 
 ### Responses web search (gateway-executed)
 
-The gateway can run web search for Claude on `/responses` itself, with Amazon
+The gateway can run web search on `/responses` itself, with Amazon
 Bedrock AgentCore Web Search (`WEB_SEARCH_BACKEND=agentcore`). OpenAI's hosted
 `web_search` tool in the body plays no part: a request opts in with the request
 header `X-Weniq-Web-Search: on` (`off` opts out; any other value is a 400). A
@@ -319,7 +320,8 @@ Mantle-backed models ignore the header.
 
 **Declaration and execution.** A request *declares* the synthetic tool when the
 header is `on`, a backend is configured and the model has the `web_search`
-capability (`config/models.toml`: Claude Sonnet 5.5 and Opus 5.5), or when its
+capability (`config/models.toml`: Claude Sonnet 5.5 and Opus 5.5, GLM, Kimi
+K3 and K3.1, DeepSeek V3.1 and V3.2), or when its
 history carries the gateway's web search marks. It *executes* searches only in
 the first case. A marked history keeps the tool declared with the header `off`
 or absent (calls answer `disabled_for_this_message`) and with the backend off or

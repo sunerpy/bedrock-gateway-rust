@@ -88,7 +88,12 @@
 #                               the answer. The flag only gates running a search;
 #                               a conversation that already declared the tool
 #                               keeps declaring it, so its replayed thinking
-#                               stays valid. Set on Claude Sonnet 5.5 and Opus 5.5.
+#                               stays valid. Set on Claude Sonnet 5.5 and Opus 5.5
+#                               and on the zai.glm, moonshotai.kimi-k3 and
+#                               deepseek.v3 entries (live 2026-12-01: GLM-5, 4.7
+#                               and 4.7-flash, Kimi K3 and K3.1, DeepSeek V3.1
+#                               and V3.2). Not on MiniMax M2.x, which kept
+#                               searching until the per-answer limit.
 #   no_reasoning_with_tools   – this model does not call tools while it thinks;
 #                               when set and a request offers a tool the model
 #                               may call (/chat/completions: non-empty tools with
@@ -547,8 +552,14 @@ max_cache_tokens = 20000 # Nova prompt-cache ceiling, in tokens
 # is not supported by this model"). The map sends "high" for every effort that
 # asks for reasoning and "none" for the two that do not.
 [[model]]
+# Web search (live 2026-12-01, local gateway with AgentCore Web Search, effort
+# medium): searches, cited answers and follow-up turns completed on DeepSeek
+# V3.1 (reasoning is withheld when the search tool is offered, see
+# no_reasoning_with_tools) and V3.2 (its tool-call marker is stripped, see
+# trailing_text_artifacts). One V3.2 stream in six ended with the gateway's
+# "no answer" message after its searches.
 match = "deepseek.v3"
-capabilities = []
+capabilities = ["web_search"]
 [model.params]
 reasoning_path = "deepseek_string"
 reasoning_effort_map = { none = "none", minimal = "none", low = "high", medium = "high", high = "high", xhigh = "high", max = "high" }
@@ -590,8 +601,12 @@ reasoning_path = "none"
 # same probe as DeepSeek above): reasoning_config takes the same bare string,
 # thinking is off by default and only "high" turns it on; "minimal", "xhigh"
 # and "max" return 400, and the object form {type, budget_tokens} returns 400.
+# Web search (live 2026-12-01, local gateway with AgentCore Web Search, effort
+# medium): searches, cited answers and follow-up turns completed on GLM-5,
+# GLM-4.7 and GLM-4.7-flash. GLM-5.3 matches this entry too; it is unverified
+# because the account has no access to it.
 match = "zai.glm"
-capabilities = []
+capabilities = ["web_search"]
 [model.params]
 reasoning_path = "deepseek_string"
 reasoning_effort_map = { none = "none", minimal = "none", low = "high", medium = "high", high = "high", xhigh = "high", max = "high" }
@@ -611,8 +626,11 @@ match = "xai.grok-4"
 capabilities = ["drop_sampling_params"]
 
 [[model]]
+# Web search (live 2026-12-01, local gateway with AgentCore Web Search, effort
+# medium): searches, cited answers and follow-up turns completed on Kimi K3
+# and Kimi K3.1 (both match this entry).
 match = "moonshotai.kimi-k3"
-capabilities = ["drop_sampling_params"]
+capabilities = ["drop_sampling_params", "web_search"]
 
 # ---------------------------------------------------------------------------
 # OpenAI GPT-5.x via bedrock-mantle
