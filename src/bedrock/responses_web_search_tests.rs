@@ -1021,12 +1021,12 @@ fn provider_plan_reads_capability_and_backend() {
     assert!(with_backend.web_search_plan(&on(OPUS)).declared);
     assert!(
         !with_backend
-            .web_search_plan(&on("global.anthropic.claude-sonnet-5"))
+            .web_search_plan(&on("global.openai.gpt-6-luna"))
             .declared
     );
     assert!(
         !with_backend
-            .web_search_plan(&on("us.amazon.nova-pro-v1:0"))
+            .web_search_plan(&on("google.gemma-3-27b-it"))
             .declared
     );
     assert!(!without_backend.web_search_plan(&on(SONNET)).declared);
@@ -1122,7 +1122,7 @@ fn provider_status_reads_capability_and_backend() {
         Some(WebSearchStatus::On)
     );
     assert_eq!(
-        with_backend.web_search_status(&request("us.amazon.nova-pro-v1:0", WebSearchHeader::On)),
+        with_backend.web_search_status(&request("google.gemma-3-27b-it", WebSearchHeader::On)),
         Some(WebSearchStatus::Unavailable)
     );
     assert_eq!(
@@ -3475,9 +3475,9 @@ async fn undeclared_requests_never_reach_the_loop() {
         Some(&server.uri()),
     );
     let without_backend = provider_with(None, limits(), Some(&server.uri()));
-    let nova = {
+    let gemma = {
         let mut request = request_1(false);
-        request.model = "us.amazon.nova-pro-v1:0".to_string();
+        request.model = "google.gemma-3-27b-it".to_string();
         request.reasoning = None;
         request
     };
@@ -3492,7 +3492,7 @@ async fn undeclared_requests_never_reach_the_loop() {
         (
             "on, no capability",
             &with_backend,
-            nova,
+            gemma,
             WebSearchHeader::On,
         ),
         (

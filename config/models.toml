@@ -88,12 +88,15 @@
 #                               the answer. The flag only gates running a search;
 #                               a conversation that already declared the tool
 #                               keeps declaring it, so its replayed thinking
-#                               stays valid. Set on Claude Sonnet 5.5 and Opus 5.5
-#                               and on the zai.glm, moonshotai.kimi-k3 and
-#                               deepseek.v3 entries (live 2026-12-01: GLM-5, 4.7
-#                               and 4.7-flash, Kimi K3 and K3.1, DeepSeek V3.1
-#                               and V3.2). Not on MiniMax M2.x, which kept
-#                               searching until the per-answer limit.
+#                               stays valid. Set where the live survey of
+#                               2026-12-01 passed: the Claude 5.5 entries and
+#                               the Claude, Nova, Grok 4, zai.glm,
+#                               moonshotai.kimi-k3 and deepseek.v3 family
+#                               entries, the GPT-6 Sol / Astra / 6.1 / 6.2
+#                               entries, and the flag-only entries at the end
+#                               of this file (Nova 2 Lite, GPT-6.2, Qwen3,
+#                               Mistral, Nemotron Nano, MiniMax M2.1), which also
+#                               list the models that stay off and why.
 #   no_reasoning_with_tools   – this model does not call tools while it thinks;
 #                               when set and a request offers a tool the model
 #                               may call (/chat/completions: non-empty tools with
@@ -515,12 +518,18 @@ reasoning_path = "adaptive_thinking"
 # MUST stay LAST among claude entries — matching is first-match substring, so
 # specific claude-* entries above win; this only catches NEW/unlisted Claude ids.
 # Its params reach only unlisted ids, but its flags reach EVERY Claude id: flags
-# are a union over every matching entry. So it carries only a flag that holds
-# for the whole family: signed_reasoning_replay. Signed and redacted thinking is
+# are a union over every matching entry. So it carries only flags that hold
+# for the whole family. signed_reasoning_replay: signed and redacted thinking is
 # Claude's own reasoning format, and every Claude id keeps getting it back
-# exactly as it did before the flag existed.
+# exactly as it did before the flag existed. web_search: every callable Claude
+# id in the us-east-2 catalog ran the gateway's search loop (live 2026-12-01:
+# 5.5, 5, Haiku 5.5, Fable 5 / 5.1 / 5.2, Opus 4.5-4.8, Sonnet 4.5 / 4.6, Haiku
+# 4.5), adaptive and budget_tokens thinking alike. Sonnet 4 and Claude 3 Haiku
+# ("reached the end of its life") and Opus 4.1 (Legacy) answer 400 either way. The Sonnet / Opus
+# 5.5 entries keep their own web_search flag from before, so a bare
+# `claude-*-5-5` id without the `anthropic.` prefix keeps it too.
 match = "anthropic.claude"
-capabilities = ["signed_reasoning_replay"]
+capabilities = ["signed_reasoning_replay", "web_search"]
 [model.params]
 cache_min_tokens = 4096 # conservative floor for unlisted Claude versions
 
@@ -532,6 +541,10 @@ cache_min_tokens = 4096 # conservative floor for unlisted Claude versions
 # Nova model family: cache points are only placed once the cacheable prefix
 # reaches this many tokens, and never beyond it.
 [[model]]
+# No web_search here: Nova Micro, Lite and Pro search, but with a tool offered
+# they open the answer with a visible "<thinking>...</thinking>" block (live
+# 2026-12-01). Nova 2 Lite does not and has a flag-only entry at the end of
+# this file. Nova Premier answers 400 ("reached the end of its life").
 match = "amazon.nova"
 capabilities = []
 [model.params]
@@ -623,7 +636,8 @@ reasoning_effort_map = { none = "none", minimal = "none", low = "high", medium =
 # (live, 2026-11-13).
 [[model]]
 match = "xai.grok-4"
-capabilities = ["drop_sampling_params"]
+# web_search: Grok 4.6 and 4.7 ran the gateway's search loop (live 2026-12-01).
+capabilities = ["drop_sampling_params", "web_search"]
 
 [[model]]
 # Web search (live 2026-12-01, local gateway with AgentCore Web Search, effort
@@ -714,21 +728,24 @@ available_regions = ["us-east-1", "us-east-2", "us-west-2"]
 #   openai_text_format.
 # Explicit cachePoint is unsupported on Converse for these models (implicit
 # caching still applies), so there is deliberately no cache_min_tokens.
+# web_search (live 2026-12-01, direct Converse with the gateway's tool): Sol,
+# Astra, 6.1 Sol and 6.1 Terra searched and answered with citations. GPT-6
+# Luna kept searching and never answered, so its entry has no flag.
 [[model]]
 match = "openai.gpt-6.1-sol"
-capabilities = ["drop_sampling_params", "openai_text_format"]
+capabilities = ["drop_sampling_params", "openai_text_format", "web_search"]
 [model.params]
 reasoning_path = "openai_effort"
 
 [[model]]
 match = "openai.gpt-6.1-terra"
-capabilities = ["drop_sampling_params", "openai_text_format"]
+capabilities = ["drop_sampling_params", "openai_text_format", "web_search"]
 [model.params]
 reasoning_path = "openai_effort"
 
 [[model]]
 match = "openai.gpt-6-sol"
-capabilities = ["drop_sampling_params", "openai_text_format"]
+capabilities = ["drop_sampling_params", "openai_text_format", "web_search"]
 [model.params]
 reasoning_path = "openai_effort"
 
@@ -740,7 +757,7 @@ reasoning_path = "openai_effort"
 
 [[model]]
 match = "openai.gpt-6-astra"
-capabilities = ["drop_sampling_params", "openai_text_format"]
+capabilities = ["drop_sampling_params", "openai_text_format", "web_search"]
 [model.params]
 reasoning_path = "openai_effort"
 
@@ -774,3 +791,76 @@ capabilities = []
 [model.params]
 chat_backend = "mantle"
 available_regions = ["us-east-1", "us-east-2", "us-west-2"]
+
+
+# ---------------------------------------------------------------------------
+# Web search — flag-only entries
+# ---------------------------------------------------------------------------
+# Models that passed the live web search survey of 2026-12-01 (us-east-2, the
+# gateway's own loop with AgentCore Web Search, stream and non-stream, plus a
+# follow-up turn that replays the first turn's output) but whose family has
+# members that did not, or that have no entry of their own. Borderline models
+# were run 8 times: Claude Sonnet 5 and MiniMax M2.1 hit the search limit once,
+# Ministral 3 3B and Nemotron Nano 3 30B / 12B never did. These
+# entries carry ONLY the flag and no params, and MUST stay AFTER every entry
+# with params: params come from the FIRST substring match, flags are the union
+# of every match, so an entry here changes nothing but web_search.
+#
+# Stay off, and why:
+# - never called the tool: Gemma 3 (4B / 12B / 27B), Magistral Small 2509,
+#   Kimi K2 Thinking;
+# - searched without a reliable answer: GPT-6 Luna and Nemotron Super 3 120B
+#   (kept searching until the per-answer limit; Super 3 in 6 of 8 runs), Kimi
+#   K2.5, MiniMax M2.5 (streams ended without an answer), Nemotron Nano 9B v2.
+#   MiniMax M2 passed but cannot be flagged alone: "minimax.minimax-m2" is a
+#   substring of the M2.1 and M2.5 ids;
+# - answer quality: Nova Micro, Lite and Pro open the answer with a visible
+#   "<thinking>...</thinking>" block when a tool is offered; Voxtral Mini 3B and
+#   Small 24B search, but answer the next turn with nonsense;
+# - no tool use on ConverseStream or none at all: DeepSeek R1, Llama 3.x / 4,
+#   Pixtral Large, Palmyra X4 / X5, Palmyra Vision 7B, Pegasus;
+# - mantle-backed (GPT-5.x, gpt-oss): Bedrock's own web search, not the
+#   gateway's; the header is ignored there.
+# GPT-6.2 has no entry of its own; the openai.gpt-6 family entry above stays
+# its first match.
+[[model]]
+match = "amazon.nova-2-lite"
+capabilities = ["web_search"]
+
+[[model]]
+match = "openai.gpt-6.2-sol"
+capabilities = ["web_search"]
+
+[[model]]
+match = "openai.gpt-6.2-astra"
+capabilities = ["web_search"]
+
+[[model]]
+# 235B 2507, 32B, Coder 30B, Coder 480B, Next 80B, VL 235B.
+match = "qwen.qwen3"
+capabilities = ["web_search"]
+
+[[model]]
+match = "mistral.mistral-large-3"
+capabilities = ["web_search"]
+
+[[model]]
+match = "mistral.devstral-2"
+capabilities = ["web_search"]
+
+[[model]]
+# Ministral 3 3B, 8B and 14B.
+match = "mistral.ministral-3"
+capabilities = ["web_search"]
+
+[[model]]
+match = "nvidia.nemotron-nano-3-30b"
+capabilities = ["web_search"]
+
+[[model]]
+match = "nvidia.nemotron-nano-12b"
+capabilities = ["web_search"]
+
+[[model]]
+match = "minimax.minimax-m2.1"
+capabilities = ["web_search"]
