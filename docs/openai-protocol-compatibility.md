@@ -112,6 +112,19 @@ must either avoid enabling extended thinking for a tool request or reject the
 unsupported combination explicitly. Ordinary Chat tool calling remains
 supported.
 
+Reasoning that Bedrock returns without a signature needs no replay. The
+open-weight models (GLM, DeepSeek, MiniMax, Kimi) never sign their reasoning,
+and Bedrock accepts their tool continuations without it. When a model's
+`reasoning_path` does not require signature replay (`deepseek_string`,
+`openai_effort`, or none), Chat renders unsigned reasoning inline as `<think>`
+and never fails the request over it, whether or not the `brtc_v1` capsule
+encoder (`CHAT_REASONING_CAPSULE_ENABLED`) is on. The tool call ids stay the
+raw Bedrock ids unless the same answer also carries signed or redacted
+reasoning, which still goes into the capsule. On a path that requires the replay
+(`adaptive_thinking`, `budget_tokens`), unsigned reasoning next to a tool call
+still fails the request when the encoder is on, because that tool call could
+not be continued. See `docs/chat-reasoning-tool-replay-incident.md`.
+
 ### Chat streaming could lose the terminal finish reason
 
 When a Bedrock `messageStop` arrived while the inline `<think>` block was open,
@@ -383,7 +396,7 @@ Tests must cover both non-streaming and streaming variants where applicable:
 | Area | Required cases |
 | --- | --- |
 | Chat tools | auto, none, required, specific tool, parallel tool deltas |
-| Chat reasoning | terminal finish reason with reasoning text and signature deltas |
+| Chat reasoning | terminal finish reason with reasoning text and signature deltas; with the capsule encoder on, unsigned reasoning with one or parallel tool calls keeps the calls and their raw ids on a path that does not require signature replay and fails on one that does |
 | Chat limits | `max_completion_tokens`, legacy `max_tokens`, omitted limit |
 | Responses functions | argument delta/done, output-item done, tool result continuation |
 | Responses custom tools | free-form input, output type, continuation output |

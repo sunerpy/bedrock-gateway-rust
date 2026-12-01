@@ -859,7 +859,7 @@ fn signature_before_any_reasoning_is_inert_then_text_is_plain() {
 
 #[test]
 fn capsule_mode_signed_reasoning_emits_decodable_tool_id_and_think_text() {
-    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)));
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), true);
     let mut visible = String::new();
     for event in [
         ev_reasoning_text("private reasoning", 0),
@@ -905,7 +905,7 @@ fn capsule_mode_signed_reasoning_emits_decodable_tool_id_and_think_text() {
 
 #[test]
 fn capsule_mode_tool_start_finalizes_complete_pending_reasoning() {
-    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)));
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), true);
     for event in [
         ev_reasoning_text("pending reasoning", 0),
         ev_reasoning_signature("pending-signature", 0),
@@ -949,7 +949,7 @@ fn capsule_mode_tool_start_finalizes_complete_pending_reasoning() {
 
 #[test]
 fn capsule_mode_signature_only_normalizes_to_empty_reasoning_text() {
-    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)));
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), true);
     st.map_event(
         &ev_reasoning_signature("signature-only", 0),
         MODEL,
@@ -991,7 +991,7 @@ fn capsule_mode_signature_only_normalizes_to_empty_reasoning_text() {
 
 #[test]
 fn capsule_mode_parallel_tools_share_the_same_reasoning_envelope() {
-    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)));
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), true);
     for event in [
         ev_reasoning_text("shared reasoning", 0),
         ev_reasoning_signature("shared-signature", 0),
@@ -1041,7 +1041,7 @@ fn capsule_mode_parallel_tools_share_the_same_reasoning_envelope() {
 
 #[test]
 fn capsule_mode_redacted_reasoning_is_preserved() {
-    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)));
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), true);
     assert!(st
         .map_event(
             &ev_reasoning_redacted(b"secret", 0),
@@ -1081,7 +1081,7 @@ fn capsule_mode_redacted_reasoning_is_preserved() {
 
 #[test]
 fn capsule_mode_rejects_reasoning_after_tool_start() {
-    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)));
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), true);
     st.map_event(
         &ev_tool_start(0, "tool-123", "get_weather"),
         MODEL,
@@ -1108,7 +1108,7 @@ fn capsule_mode_rejects_reasoning_after_tool_start() {
 
 #[test]
 fn capsule_mode_rejects_unsigned_reasoning_before_tool_id() {
-    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)));
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), true);
     st.map_event(
         &ev_reasoning_text("unsigned reasoning", 0),
         MODEL,
@@ -1135,7 +1135,7 @@ fn capsule_mode_rejects_unsigned_reasoning_before_tool_id() {
 
 #[test]
 fn capsule_mode_tool_without_reasoning_keeps_raw_id() {
-    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)));
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), true);
 
     let start = st
         .map_event(
@@ -1173,7 +1173,7 @@ fn disabled_capsule_runtime_matches_legacy_tool_start() {
         .map_event(&event, MODEL, MID, true, RID, t0())
         .expect("legacy maps")
         .expect("legacy emits");
-    let disabled = StreamState::with_capsule(Some(capsule_runtime(false)))
+    let disabled = StreamState::with_capsule(Some(capsule_runtime(false)), true)
         .map_event(&event, MODEL, MID, true, RID, t0())
         .expect("disabled maps")
         .expect("disabled emits");
@@ -1186,7 +1186,7 @@ fn disabled_capsule_runtime_matches_legacy_tool_start() {
 
 #[test]
 fn capsule_mode_propagates_encoder_oversize_as_internal_error() {
-    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)));
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), true);
     let oversized_reasoning = "x".repeat(65_536);
     for event in [
         ev_reasoning_text(&oversized_reasoning, 0),
@@ -1209,6 +1209,298 @@ fn capsule_mode_propagates_encoder_oversize_as_internal_error() {
         .expect_err("oversize capsule must fail");
 
     assert!(matches!(error, AppError::Internal(_)));
+}
+
+// -- unsigned reasoning and the signature requirement ----------------------
+//
+// Open-weight models stream reasoning text with no signature, and Bedrock
+// continues their tool calls without any reasoning replay. Their reasoning
+// path does not require signature replay, so with `signed_reasoning_required`
+// set to `false` the capsule-mode stream must emit exactly the legacy chunks.
+
+/// Feed `events` through `state` in order and collect the emitted chunks with
+/// the wall-clock `created` cleared, so two runs compare equal.
+fn drive(
+    state: &mut StreamState,
+    events: &[ConverseStreamOutput],
+) -> Result<Vec<ChatStreamResponse>, AppError> {
+    let mut chunks = Vec::new();
+    for event in events {
+        if let Some(mut chunk) = state.map_event(event, MODEL, MID, true, RID, t0())? {
+            chunk.created = 0;
+            chunks.push(chunk);
+        }
+    }
+    Ok(chunks)
+}
+
+fn as_json(chunks: &[ChatStreamResponse]) -> Value {
+    serde_json::to_value(chunks).expect("chunks serialize")
+}
+
+fn visible_content(chunks: &[ChatStreamResponse]) -> String {
+    chunks
+        .iter()
+        .filter_map(|chunk| chunk.choices.first()?.delta.content.clone())
+        .collect()
+}
+
+/// `(index, id)` of every tool-call start delta (the only deltas with an id).
+fn tool_starts(chunks: &[ChatStreamResponse]) -> Vec<(Option<i32>, String)> {
+    chunks
+        .iter()
+        .filter_map(|chunk| chunk.choices.first()?.delta.tool_calls.as_ref()?.first())
+        .filter_map(|call| Some((call.index, call.id.clone()?)))
+        .collect()
+}
+
+fn finish_reasons(chunks: &[ChatStreamResponse]) -> Vec<String> {
+    chunks
+        .iter()
+        .filter_map(|chunk| chunk.choices.first()?.finish_reason.clone())
+        .collect()
+}
+
+fn internal_message(error: AppError) -> String {
+    match error {
+        AppError::Internal(message) => message,
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+}
+
+/// Unsigned reasoning text on block 0, optionally closed by its own
+/// `contentBlockStop`, then one tool block per id, `messageStop(tool_use)`
+/// and usage.
+fn unsigned_reasoning_then_tools(
+    tool_ids: &[&str],
+    stop_reasoning_block: bool,
+) -> Vec<ConverseStreamOutput> {
+    let mut events = vec![
+        ev_message_start(ConversationRole::Assistant),
+        ev_reasoning_text("look up", 0),
+        ev_reasoning_text(" the weather", 0),
+    ];
+    if stop_reasoning_block {
+        events.push(ev_block_stop(0));
+    }
+    for (block, id) in (1..).zip(tool_ids) {
+        events.push(ev_tool_start(block, id, "get_weather"));
+        events.push(ev_tool_input(block, r#"{"city":"Paris"}"#));
+        events.push(ev_block_stop(block));
+    }
+    events.push(ev_message_stop(StopReason::ToolUse));
+    events.push(ev_metadata(12, 6, 18, None, None));
+    events
+}
+
+#[test]
+fn capsule_mode_streams_unsigned_reasoning_and_tool_call_without_signature_requirement() {
+    // With and without the reasoning block's own stop: the tool start is an
+    // implicit boundary either way.
+    for stop_reasoning_block in [true, false] {
+        let events = unsigned_reasoning_then_tools(&["tooluse_raw"], stop_reasoning_block);
+        let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), false);
+
+        let chunks = drive(&mut st, &events).expect("unsigned reasoning needs no replay");
+
+        assert_eq!(
+            visible_content(&chunks),
+            "<think>look up the weather</think>"
+        );
+        assert_eq!(
+            tool_starts(&chunks),
+            vec![(Some(0), "tooluse_raw".to_string())]
+        );
+        assert_eq!(finish_reasons(&chunks), vec!["tool_calls"]);
+        let legacy = drive(&mut StreamState::new(), &events).expect("legacy maps");
+        assert_eq!(as_json(&chunks), as_json(&legacy));
+    }
+}
+
+#[test]
+fn capsule_mode_streams_unsigned_reasoning_and_parallel_tools_without_signature_requirement() {
+    let events = unsigned_reasoning_then_tools(&["tooluse_a", "tooluse_b"], true);
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), false);
+
+    let chunks = drive(&mut st, &events).expect("unsigned reasoning needs no replay");
+
+    assert_eq!(
+        tool_starts(&chunks),
+        vec![
+            (Some(0), "tooluse_a".to_string()),
+            (Some(1), "tooluse_b".to_string())
+        ]
+    );
+    assert_eq!(finish_reasons(&chunks), vec!["tool_calls"]);
+    let legacy = drive(&mut StreamState::new(), &events).expect("legacy maps");
+    assert_eq!(as_json(&chunks), as_json(&legacy));
+}
+
+#[test]
+fn capsule_mode_streams_unsigned_reasoning_after_tool_call_without_signature_requirement() {
+    let events = [
+        ev_message_start(ConversationRole::Assistant),
+        ev_tool_start(0, "tooluse_first", "lookup"),
+        ev_tool_input(0, "{}"),
+        ev_block_stop(0),
+        ev_reasoning_text("between calls", 1),
+        ev_block_stop(1),
+        ev_tool_start(2, "tooluse_second", "lookup"),
+        ev_tool_input(2, "{}"),
+        ev_block_stop(2),
+        ev_message_stop(StopReason::ToolUse),
+    ];
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), false);
+
+    let chunks = drive(&mut st, &events).expect("unsigned reasoning after a tool call is inline");
+
+    assert_eq!(visible_content(&chunks), "<think>between calls</think>");
+    assert_eq!(
+        tool_starts(&chunks),
+        vec![
+            (Some(0), "tooluse_first".to_string()),
+            (Some(1), "tooluse_second".to_string())
+        ]
+    );
+    assert_eq!(finish_reasons(&chunks), vec!["tool_calls"]);
+    let legacy = drive(&mut StreamState::new(), &events).expect("legacy maps");
+    assert_eq!(as_json(&chunks), as_json(&legacy));
+}
+
+#[test]
+fn capsule_mode_still_seals_signed_reasoning_without_signature_requirement() {
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), false);
+
+    let chunks = drive(
+        &mut st,
+        &[
+            ev_reasoning_text("unsigned", 0),
+            ev_block_stop(0),
+            ev_reasoning_text("signed", 1),
+            ev_reasoning_signature("provider-signature", 1),
+            ev_block_stop(1),
+            ev_tool_start(2, "tool-signed", "lookup"),
+        ],
+    )
+    .expect("signed reasoning is replayable");
+
+    let start = chunks.last().expect("tool start emits");
+    let decoded = decode_capsule(
+        tool_call(start).id.as_deref().expect("capsule id"),
+        &capsule_keyring(),
+    )
+    .expect("capsule decodes");
+    assert_eq!(decoded.tool_use_id, "tool-signed");
+    // Only the signed block is replayable; the unsigned one stays inline.
+    assert_eq!(
+        decoded.reasoning_blocks,
+        vec![json!({
+            "reasoningText": { "text": "signed", "signature": "provider-signature" }
+        })]
+    );
+}
+
+#[test]
+fn capsule_mode_still_seals_redacted_reasoning_without_signature_requirement() {
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), false);
+
+    let chunks = drive(
+        &mut st,
+        &[
+            ev_reasoning_redacted(b"secret", 0),
+            ev_block_stop(0),
+            ev_tool_start(1, "tool-redacted", "inspect"),
+        ],
+    )
+    .expect("redacted reasoning is replayable");
+
+    let start = chunks.last().expect("tool start emits");
+    let decoded = decode_capsule(
+        tool_call(start).id.as_deref().expect("capsule id"),
+        &capsule_keyring(),
+    )
+    .expect("capsule decodes");
+    assert_eq!(decoded.tool_use_id, "tool-redacted");
+    assert_eq!(
+        decoded.reasoning_blocks,
+        vec![json!({ "redactedContent": "c2VjcmV0" })]
+    );
+}
+
+#[test]
+fn capsule_mode_rejects_replayable_reasoning_after_tool_start_without_signature_requirement() {
+    // A signature follows the text it signs, so that text streams first; the
+    // signature then makes the block one only a capsule could carry.
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), false);
+    let error = drive(
+        &mut st,
+        &[
+            ev_tool_start(0, "tool-123", "get_weather"),
+            ev_reasoning_text("late reasoning", 1),
+            ev_reasoning_signature("signature", 1),
+        ],
+    )
+    .expect_err("signed reasoning after a tool call must fail");
+    assert_eq!(
+        internal_message(error),
+        "interleaved reasoning after tool use is not representable in a brtc_v1 capsule"
+    );
+
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), false);
+    let error = drive(
+        &mut st,
+        &[
+            ev_tool_start(0, "tool-123", "get_weather"),
+            ev_reasoning_redacted(b"secret", 1),
+        ],
+    )
+    .expect_err("redacted reasoning after a tool call must fail");
+    assert_eq!(
+        internal_message(error),
+        "interleaved reasoning after tool use is not representable in a brtc_v1 capsule"
+    );
+}
+
+#[test]
+fn capsule_mode_keeps_unsigned_reasoning_errors_with_signature_requirement() {
+    for stop_reasoning_block in [true, false] {
+        let events = unsigned_reasoning_then_tools(&["tool-a", "tool-b"], stop_reasoning_block);
+        let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), true);
+
+        let error = drive(&mut st, &events).expect_err("missing signature must fail");
+
+        assert_eq!(
+            internal_message(error),
+            "reasoning block was incomplete before the tool call id was emitted"
+        );
+    }
+
+    let mut st = StreamState::with_capsule(Some(capsule_runtime(true)), true);
+    let error = drive(
+        &mut st,
+        &[
+            ev_tool_start(0, "tool-123", "get_weather"),
+            ev_reasoning_text("late reasoning", 1),
+        ],
+    )
+    .expect_err("interleaving must fail");
+    assert_eq!(
+        internal_message(error),
+        "interleaved reasoning after tool use is not representable in a brtc_v1 capsule"
+    );
+}
+
+#[test]
+fn disabled_capsule_runtime_ignores_the_signature_requirement() {
+    let events = unsigned_reasoning_then_tools(&["tooluse_a", "tooluse_b"], false);
+    let legacy = drive(&mut StreamState::new(), &events).expect("legacy maps");
+
+    for signed_reasoning_required in [true, false] {
+        let mut st =
+            StreamState::with_capsule(Some(capsule_runtime(false)), signed_reasoning_required);
+        let chunks = drive(&mut st, &events).expect("the encoder is off");
+        assert_eq!(as_json(&chunks), as_json(&legacy));
+    }
 }
 
 // ===========================================================================

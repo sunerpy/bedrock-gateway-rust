@@ -953,6 +953,21 @@ impl BedrockChatProvider {
         Ok((args, cache_points_injected))
     }
 
+    /// Whether reasoning that Bedrock returns next to a tool call must carry
+    /// a signature for this request.
+    ///
+    /// Only reasoning paths that produce Bedrock signatures need the
+    /// `brtc_v1` capsule to replay them on the tool continuation; the request
+    /// side ([`Self::assemble`]) already decides with the same predicate.
+    /// Other paths return unsigned reasoning that Bedrock continues without,
+    /// so the response mappers render it inline and keep the raw tool call
+    /// ids instead of failing the response.
+    fn signed_reasoning_required(&self, req: &NormalizedChatRequest) -> bool {
+        self.caps
+            .reasoning_path(&req.resolved_model)
+            .requires_signature_replay()
+    }
+
     /// Resolve a per-request region override from the region-routing table.
     ///
     /// `None` means "use the home-region client and the original model id". When
@@ -1139,6 +1154,7 @@ impl ChatProvider for BedrockChatProvider {
             &req.request.model,
             &message_id,
             Some(&self.capsule),
+            self.signed_reasoning_required(req),
         )
     }
 
@@ -1176,6 +1192,7 @@ impl ChatProvider for BedrockChatProvider {
             req.request_id.clone(),
             req.received_at,
             Some(Arc::clone(&self.capsule)),
+            self.signed_reasoning_required(req),
         ))
     }
 }

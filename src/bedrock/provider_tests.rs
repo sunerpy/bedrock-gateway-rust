@@ -381,6 +381,31 @@ async fn chat_assemble_rejects_forced_tool_choice_with_extended_thinking() {
     }
 }
 
+#[tokio::test]
+async fn signed_reasoning_requirement_follows_the_reasoning_path() {
+    // Only paths that produce Bedrock signatures make the response mappers
+    // fail on unsigned reasoning next to a tool call.
+    for (reasoning_path, required) in [
+        (ReasoningPath::AdaptiveThinking, true),
+        (ReasoningPath::BudgetTokens, true),
+        (ReasoningPath::DeepseekString, false),
+        (ReasoningPath::OpenaiEffort, false),
+        (ReasoningPath::None, false),
+    ] {
+        let provider = test_provider_with_reasoning_path(reasoning_path).await;
+        let req = normalized_chat_request(base_chat_request(
+            vec![assistant_tool_call("get_weather"), tool_result_message()],
+            Some(vec![function_tool("get_weather", "Real weather tool")]),
+        ));
+
+        assert_eq!(
+            provider.signed_reasoning_required(&req),
+            required,
+            "{reasoning_path:?}"
+        );
+    }
+}
+
 // ----- json_to_document / document_to_json round trips -------------------
 
 #[test]
@@ -781,7 +806,7 @@ fn converse_output_to_json_text_and_usage() {
     assert_eq!(value["usage"]["totalTokens"], 10);
 
     // And feeding it through the pure mapper yields a clean ChatResponse.
-    let resp = response::from_converse_output(&value, "m", "chatcmpl-x", None).expect("map");
+    let resp = response::from_converse_output(&value, "m", "chatcmpl-x", None, true).expect("map");
     assert_eq!(resp.choices[0].message.content.as_deref(), Some("Hi there"));
     assert_eq!(resp.usage.prompt_tokens, 8);
 }
@@ -823,7 +848,7 @@ fn converse_output_to_json_tool_use() {
     assert_eq!(tool_use["name"], "get_weather");
     assert_eq!(tool_use["input"], json!({ "city": "Paris" }));
 
-    let resp = response::from_converse_output(&value, "m", "id", None).expect("map");
+    let resp = response::from_converse_output(&value, "m", "id", None, true).expect("map");
     assert_eq!(resp.choices[0].finish_reason.as_deref(), Some("tool_calls"));
     let calls = resp.choices[0].message.tool_calls.as_ref().expect("calls");
     assert_eq!(calls[0].id.as_deref(), Some("call_1"));

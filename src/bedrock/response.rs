@@ -61,18 +61,29 @@ use crate::openai::schema::{
 /// `stopReason`. `model` is echoed verbatim into the response; `message_id`
 /// becomes the response `id`.
 ///
+/// With an enabled `capsule` encoder, signed and redacted reasoning before the
+/// tool calls is sealed into `brtc_v1` tool call ids.
+/// `signed_reasoning_required` is `true` when the request's reasoning path
+/// produces Bedrock signatures that a tool continuation must replay
+/// ([`ReasoningPath::requires_signature_replay`](crate::config::ReasoningPath::requires_signature_replay)).
+/// Unsigned reasoning next to a tool call then fails the response; when it is
+/// `false`, unsigned reasoning is only rendered inline.
+///
 /// Ports `_create_response` (bedrock.py:1315-1405) together with the call-site
 /// token extraction (bedrock.py:621-648).
 ///
 /// # Errors
 ///
 /// Returns [`AppError::Internal`] if the output is missing the
-/// `output.message.content` array (a malformed upstream response).
+/// `output.message.content` array (a malformed upstream response), or, with an
+/// enabled encoder, if reasoning that must be replayed cannot be sealed into
+/// the tool call ids.
 pub fn from_converse_output(
     output: &Value,
     model: &str,
     message_id: &str,
     capsule: Option<&CapsuleRuntime>,
+    signed_reasoning_required: bool,
 ) -> Result<ChatResponse, AppError> {
     // --- Extract content blocks (output.message.content) ---------------------
     let content = output
@@ -140,13 +151,19 @@ pub fn from_converse_output(
                 },
             });
         } else if let Some(reasoning_block) = c.get("reasoningContent") {
-            if capsule.is_some() && tool_use_seen {
+            // A tool continuation must replay signed and redacted reasoning,
+            // and any reasoning of a path that signs it (unsigned reasoning
+            // there fails below). Unsigned reasoning of a path that never
+            // signs needs no replay: it only renders inline.
+            let must_replay = capsule.is_some()
+                && (signed_reasoning_required || reasoning_block_is_valid(reasoning_block));
+            if must_replay && tool_use_seen {
                 return Err(AppError::Internal(
                     "interleaved reasoning after tool use is not representable in a brtc_v1 capsule"
                         .to_string(),
                 ));
             }
-            if capsule.is_some() {
+            if must_replay {
                 if reasoning_block_is_valid(reasoning_block) {
                     reasoning_blocks.push(reasoning_block.clone());
                 } else {

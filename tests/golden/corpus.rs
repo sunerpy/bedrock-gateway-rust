@@ -309,7 +309,7 @@ async fn translation_response_format_json_schema() {
 fn run_response(case: &str, model: &str, extra_ignore: &[&str]) {
     let bedrock_output = load_json(format!("response/{case}/bedrock_output.json"));
     let expected = load_json(format!("response/{case}/expected_openai_response.json"));
-    let resp = response::from_converse_output(&bedrock_output, model, "chatcmpl-x", None)
+    let resp = response::from_converse_output(&bedrock_output, model, "chatcmpl-x", None, true)
         .expect("from_converse_output");
     let actual = serde_json::to_value(&resp).expect("serialize ChatResponse");
 

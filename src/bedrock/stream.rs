@@ -120,6 +120,9 @@ pub struct StreamState {
     /// Accumulated reasoning tokens (estimated, cl100k_base) for the usage chunk.
     reasoning_tokens: u32,
     capsule: Option<Arc<CapsuleRuntime>>,
+    /// Whether the request's reasoning path produces Bedrock signatures that a
+    /// tool continuation must replay. Read only while `capsule` is set.
+    signed_reasoning_required: bool,
     reasoning_by_block: HashMap<i32, ReasoningBlockAccum>,
     reasoning_blocks: BTreeMap<i32, Value>,
     incomplete_reasoning: bool,
@@ -133,10 +136,19 @@ impl StreamState {
         Self::default()
     }
 
+    /// Create a state machine that seals reasoning into `brtc_v1` tool call
+    /// ids when `capsule`'s encoder is on. `signed_reasoning_required` is
+    /// `true` when the request's reasoning path must replay Bedrock
+    /// signatures; when it is `false`, unsigned reasoning is only rendered
+    /// inline (see [`crate::bedrock::response::from_converse_output`]).
     #[must_use]
-    pub fn with_capsule(capsule: Option<Arc<CapsuleRuntime>>) -> Self {
+    pub fn with_capsule(
+        capsule: Option<Arc<CapsuleRuntime>>,
+        signed_reasoning_required: bool,
+    ) -> Self {
         Self {
             capsule: capsule.filter(|runtime| runtime.encoder_enabled),
+            signed_reasoning_required,
             ..Self::default()
         }
     }
@@ -390,7 +402,13 @@ impl StreamState {
             // Reasoning content (bedrock.py:1461-1475).
             ContentBlockDelta::ReasoningContent(rc) => {
                 if self.capsule.is_some() {
-                    if self.tool_use_seen {
+                    // A text delta cannot tell yet whether its block will be
+                    // signed. On a path that never signs, unsigned reasoning
+                    // after a tool call only renders inline, so there only a
+                    // non-text delta (a signature or redacted content) fails.
+                    let must_replay = self.signed_reasoning_required
+                        || !matches!(rc, ReasoningContentBlockDelta::Text(_));
+                    if self.tool_use_seen && must_replay {
                         return Err(AppError::Internal(
                             "interleaved reasoning after tool use is not representable in a brtc_v1 capsule"
                                 .to_string(),
@@ -502,9 +520,11 @@ impl StreamState {
         } else {
             None
         };
+        // Unsigned reasoning of a path that never signs needs no replay: it
+        // was already rendered inline and stays out of the capsule.
         if let Some(block) = block.filter(reasoning_block_is_valid) {
             self.reasoning_blocks.insert(block_index, block);
-        } else if content_seen {
+        } else if content_seen && self.signed_reasoning_required {
             self.incomplete_reasoning = true;
         }
     }
@@ -567,6 +587,10 @@ fn now_unix_secs() -> i64 {
 /// ## No timeout
 ///
 /// No timeout wraps the loop — applying one would sever the SSE connection.
+// Each argument is a distinct per-request input forwarded verbatim to the
+// state machine or the chunks; the one caller fills them from the request, so
+// grouping them into a struct would only add indirection.
+#[allow(clippy::too_many_arguments)]
 pub fn converse_stream_to_openai(
     output: ConverseStreamOutputOp,
     model: String,
@@ -575,10 +599,11 @@ pub fn converse_stream_to_openai(
     request_id: Arc<str>,
     start: Instant,
     capsule: Option<Arc<CapsuleRuntime>>,
+    signed_reasoning_required: bool,
 ) -> ChatStream {
     let s = stream! {
         let mut receiver = output.stream;
-        let mut state = StreamState::with_capsule(capsule);
+        let mut state = StreamState::with_capsule(capsule, signed_reasoning_required);
         loop {
             match receiver.recv().await {
                 Ok(Some(event)) => {
