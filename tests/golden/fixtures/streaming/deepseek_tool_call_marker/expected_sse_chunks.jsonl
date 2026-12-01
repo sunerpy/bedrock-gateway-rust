@@ -1,0 +1,7 @@
+data: {"id":"chatcmpl-x","object":"chat.completion.chunk","created":1700000000,"model":"deepseek.v3.2","system_fingerprint":"fp","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}
+data: {"id":"chatcmpl-x","object":"chat.completion.chunk","created":1700000000,"model":"deepseek.v3.2","system_fingerprint":"fp","choices":[{"index":0,"delta":{"content":"I'll search for that."}}]}
+data: {"id":"chatcmpl-x","object":"chat.completion.chunk","created":1700000000,"model":"deepseek.v3.2","system_fingerprint":"fp","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tooluse_1","type":"function","function":{"name":"web_search","arguments":""}}]}}]}
+data: {"id":"chatcmpl-x","object":"chat.completion.chunk","created":1700000000,"model":"deepseek.v3.2","system_fingerprint":"fp","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","function":{"arguments":"{\"query\":\"rust release\"}"}}]}}]}
+data: {"id":"chatcmpl-x","object":"chat.completion.chunk","created":1700000000,"model":"deepseek.v3.2","system_fingerprint":"fp","choices":[{"index":0,"finish_reason":"tool_calls","delta":{}}]}
+data: {"id":"chatcmpl-x","object":"chat.completion.chunk","created":1700000000,"model":"deepseek.v3.2","system_fingerprint":"fp","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":25,"total_tokens":145}}
+data: [DONE]

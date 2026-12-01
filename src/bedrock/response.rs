@@ -47,6 +47,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::bedrock::capsule::{encode_capsule, reasoning_block_is_valid, CapsuleRuntime};
+use crate::bedrock::text_artifacts::strip_trailing;
 use crate::bedrock::tokens::{compute_token_usage, estimate_reasoning_tokens};
 use crate::error::AppError;
 use crate::openai::schema::{
@@ -84,6 +85,32 @@ pub fn from_converse_output(
     message_id: &str,
     capsule: Option<&CapsuleRuntime>,
     signed_reasoning_required: bool,
+) -> Result<ChatResponse, AppError> {
+    from_converse_output_with_text_artifacts(
+        output,
+        model,
+        message_id,
+        capsule,
+        signed_reasoning_required,
+        &[],
+    )
+}
+
+/// [`from_converse_output`] for a model with trailing text artifacts
+/// (`params.trailing_text_artifacts`): each text block loses the artifact at
+/// its end ([`crate::bedrock::text_artifacts`]), and a block that held only an
+/// artifact counts as no text. With no artifacts the two are the same.
+///
+/// # Errors
+///
+/// As [`from_converse_output`].
+pub fn from_converse_output_with_text_artifacts(
+    output: &Value,
+    model: &str,
+    message_id: &str,
+    capsule: Option<&CapsuleRuntime>,
+    signed_reasoning_required: bool,
+    text_artifacts: &[String],
 ) -> Result<ChatResponse, AppError> {
     // --- Extract content blocks (output.message.content) ---------------------
     let content = output
@@ -178,8 +205,14 @@ pub fn from_converse_output(
                 reasoning.push_str(t);
             }
         } else if let Some(t) = c.get("text").and_then(Value::as_str) {
-            // Mirrors Python: last text block wins (assignment, not append).
-            text = t.to_string();
+            match strip_trailing(t, text_artifacts) {
+                // A block that held only an artifact is no text: it does not
+                // replace an earlier block's text.
+                Some("") => {}
+                Some(kept) => text = kept.to_string(),
+                // Mirrors Python: last text block wins (assignment, not append).
+                None => text = t.to_string(),
+            }
         }
         // Unknown blocks are ignored (Python logs a warning; parity-neutral).
     }

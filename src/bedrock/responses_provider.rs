@@ -860,6 +860,7 @@ impl ResponsesProvider for BedrockResponsesProvider {
                 &req.request.model,
                 &resp_id(),
                 &assembled.tool_registry,
+                &self.caps.trailing_text_artifacts(resolved),
             );
         }
 
@@ -891,6 +892,7 @@ impl ResponsesProvider for BedrockResponsesProvider {
             &req.request.model,
             &response_id,
             &assembled.tool_registry,
+            &self.caps.trailing_text_artifacts(resolved),
         )
     }
 
@@ -933,6 +935,7 @@ impl ResponsesProvider for BedrockResponsesProvider {
                 req.request.clone(),
                 assembled.tool_registry,
                 runtime,
+                self.caps.trailing_text_artifacts(resolved),
             ));
         }
 
@@ -963,6 +966,7 @@ impl ResponsesProvider for BedrockResponsesProvider {
             req.request.clone(),
             assembled.tool_registry,
             runtime,
+            self.caps.trailing_text_artifacts(resolved),
         ))
     }
 

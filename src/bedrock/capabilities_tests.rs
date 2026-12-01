@@ -948,3 +948,35 @@ fn models_without_a_configured_map_resolve_none() {
         assert!(c.reasoning_effort_map(id).is_none(), "{id}");
     }
 }
+
+/// DeepSeek V3.2's native tool-call marker (U+FF5C FULLWIDTH VERTICAL LINE).
+const DSML_MARKER: &str = "<\u{ff5c}DSML\u{ff5c}function_calls";
+
+#[test]
+fn trailing_text_artifacts_come_from_the_first_matching_entry() {
+    let c = caps();
+    // Every DeepSeek V3 id takes the `deepseek.v3` entry's params, V3.1 too:
+    // its own entry only adds a flag.
+    for id in [
+        "deepseek.v3.2",
+        "us.deepseek.v3.2",
+        "deepseek.v3-v1:0",
+        FULL_DEEPSEEK_V3,
+    ] {
+        assert_eq!(
+            c.trailing_text_artifacts(id),
+            vec![DSML_MARKER.to_string()],
+            "{id}"
+        );
+    }
+    for id in [
+        FULL_OPUS_5,
+        FULL_SONNET_4_5,
+        FULL_NOVA,
+        "zai.glm-5",
+        "global.openai.gpt-6.1-sol",
+        "some.unknown.model-v1:0",
+    ] {
+        assert!(c.trailing_text_artifacts(id).is_empty(), "{id}");
+    }
+}

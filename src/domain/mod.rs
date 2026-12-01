@@ -417,6 +417,13 @@ pub trait ModelCapabilities: Send + Sync {
     /// region gate (the model is served everywhere); a non-empty list is the
     /// set of regions in which the model is available.
     fn model_regions(&self, model: &str) -> Option<Vec<String>>;
+
+    /// Literal strings this model leaves at the end of a text block, cut off
+    /// by the Converse render paths (`params.trailing_text_artifacts`). Empty
+    /// for every model that declares none, which renders unchanged.
+    fn trailing_text_artifacts(&self, _model: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Per-model region routing.

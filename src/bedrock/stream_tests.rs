@@ -1504,6 +1504,223 @@ fn disabled_capsule_runtime_ignores_the_signature_requirement() {
 }
 
 // ===========================================================================
+// Trailing text artifacts (DeepSeek V3.2's tool-call marker).
+// ===========================================================================
+
+/// DeepSeek V3.2's tool-call marker (U+FF5C FULLWIDTH VERTICAL LINE).
+const DSML_MARKER: &str = "<\u{ff5c}DSML\u{ff5c}function_calls";
+const DEEPSEEK: &str = "deepseek.v3.2";
+
+fn dsml() -> Vec<String> {
+    vec![DSML_MARKER.to_string()]
+}
+
+/// Drive `events` the way [`converse_stream_to_openai`] does:
+/// `map_event_chunks` per event, then `finish` at the end of the stream.
+fn drive_chunks(
+    state: &mut StreamState,
+    events: &[ConverseStreamOutput],
+) -> Result<Vec<ChatStreamResponse>, AppError> {
+    let mut chunks = Vec::new();
+    for event in events {
+        chunks.extend(state.map_event_chunks(event, DEEPSEEK, MID, true, RID, t0())?);
+    }
+    chunks.extend(state.finish(DEEPSEEK, MID));
+    for chunk in &mut chunks {
+        chunk.created = 0;
+    }
+    Ok(chunks)
+}
+
+/// A DeepSeek tool-call turn: optional reasoning on block 0, `text` deltas on
+/// block 1 (closed by its `contentBlockStop` when `stop_text`), a
+/// `web_search` call on block 2, `messageStop(tool_use)` and usage.
+fn deepseek_tool_turn(
+    reasoning: Option<&str>,
+    text: &[&str],
+    stop_text: bool,
+) -> Vec<ConverseStreamOutput> {
+    let mut events = vec![ev_message_start(ConversationRole::Assistant)];
+    if let Some(reasoning) = reasoning {
+        events.push(ev_reasoning_text(reasoning, 0));
+        events.push(ev_block_stop(0));
+    }
+    events.extend(text.iter().map(|delta| ev_text(delta, 1)));
+    if stop_text {
+        events.push(ev_block_stop(1));
+    }
+    events.push(ev_tool_start(2, "tooluse_1", "web_search"));
+    events.push(ev_tool_input(2, r#"{"query":"rust"}"#));
+    events.push(ev_block_stop(2));
+    events.push(ev_message_stop(StopReason::ToolUse));
+    events.push(ev_metadata(10, 5, 15, None, None));
+    events
+}
+
+fn assert_search_call(chunks: &[ChatStreamResponse]) {
+    assert_eq!(
+        tool_starts(chunks),
+        vec![(Some(0), "tooluse_1".to_string())]
+    );
+    let arguments: String = chunks
+        .iter()
+        .filter_map(|chunk| chunk.choices.first()?.delta.tool_calls.clone())
+        .flatten()
+        .map(|call| call.function.arguments)
+        .collect();
+    assert_eq!(arguments, r#"{"query":"rust"}"#);
+    let finish = chunks
+        .iter()
+        .find_map(|chunk| chunk.choices.first()?.finish_reason.clone());
+    assert_eq!(finish.as_deref(), Some("tool_calls"));
+    assert!(!serde_json::to_string(chunks).unwrap().contains("DSML"));
+}
+
+#[test]
+fn deepseek_marker_is_cut_from_streamed_text_before_a_tool_call() {
+    let splits: [&[&str]; 3] = [
+        &["I'll search for that.\n\n<\u{ff5c}DSML\u{ff5c}function_calls"],
+        &[
+            "I'll search for that.",
+            "\n\n",
+            "<\u{ff5c}DSML\u{ff5c}",
+            "function_calls",
+        ],
+        &[
+            "I'll search for that.\n\n<",
+            "\u{ff5c}DSML\u{ff5c}func",
+            "tion_calls\n",
+        ],
+    ];
+    for text in splits {
+        for stop_text in [true, false] {
+            let mut st = StreamState::new().with_text_artifacts(&dsml());
+            let chunks = drive_chunks(&mut st, &deepseek_tool_turn(None, text, stop_text))
+                .expect("stream maps");
+            assert_eq!(
+                visible_content(&chunks),
+                "I'll search for that.",
+                "{text:?} stop_text={stop_text}"
+            );
+            assert_search_call(&chunks);
+        }
+    }
+}
+
+#[test]
+fn deepseek_marker_only_text_streams_no_content() {
+    for stop_text in [true, false] {
+        let mut st = StreamState::new().with_text_artifacts(&dsml());
+        let events = deepseek_tool_turn(None, &["\n\n", DSML_MARKER], stop_text);
+        let chunks = drive_chunks(&mut st, &events).expect("stream maps");
+        // Only the role chunk's empty content.
+        assert_eq!(visible_content(&chunks), "");
+        assert!(chunks
+            .iter()
+            .filter_map(|chunk| chunk.choices.first()?.delta.content.as_deref())
+            .all(str::is_empty));
+        assert_search_call(&chunks);
+
+        // With reasoning, the think block closes and no text follows it.
+        let mut st = StreamState::new().with_text_artifacts(&dsml());
+        let events = deepseek_tool_turn(Some("Need a search."), &["\n\n", DSML_MARKER], stop_text);
+        let chunks = drive_chunks(&mut st, &events).expect("stream maps");
+        assert_eq!(visible_content(&chunks), "<think>Need a search.</think>");
+        assert_search_call(&chunks);
+    }
+}
+
+#[test]
+fn held_text_is_released_in_order_at_each_boundary() {
+    // Whitespace that precedes no marker comes out before the tool call,
+    // whether the text block's own stop or the tool start ends the block.
+    for stop_text in [true, false] {
+        let mut st = StreamState::new().with_text_artifacts(&dsml());
+        let events = deepseek_tool_turn(None, &["Searching.", "\n\n"], stop_text);
+        let chunks = drive_chunks(&mut st, &events).expect("stream maps");
+        assert_eq!(visible_content(&chunks), "Searching.\n\n");
+        let flushed = chunks
+            .iter()
+            .position(|chunk| chunk.choices[0].delta.content.as_deref() == Some("\n\n"))
+            .expect("held whitespace flushed");
+        let tool = chunks
+            .iter()
+            .position(|chunk| {
+                chunk
+                    .choices
+                    .first()
+                    .is_some_and(|choice| choice.delta.tool_calls.is_some())
+            })
+            .expect("tool call");
+        assert!(flushed < tool, "the text comes before the tool call");
+        assert_search_call(&chunks);
+    }
+
+    // Without messageStop, metadata ends the block: the text comes before the
+    // usage chunk.
+    let mut st = StreamState::new().with_text_artifacts(&dsml());
+    let chunks = drive_chunks(
+        &mut st,
+        &[ev_text("Partial \n", 0), ev_metadata(1, 1, 2, None, None)],
+    )
+    .expect("stream maps");
+    assert_eq!(visible_content(&chunks), "Partial \n");
+    assert!(chunks.last().unwrap().usage.is_some());
+    assert!(chunks.last().unwrap().choices.is_empty());
+
+    // The end of the stream flushes what is still held, a partial marker too.
+    let mut st = StreamState::new().with_text_artifacts(&dsml());
+    let chunks = drive_chunks(&mut st, &[ev_text("Bye <\u{ff5c}DS", 0)]).expect("stream maps");
+    assert_eq!(visible_content(&chunks), "Bye <\u{ff5c}DS");
+}
+
+#[test]
+fn text_artifacts_leave_other_streams_unchanged() {
+    // The marker in the middle of a block stays.
+    let middle = [
+        ev_message_start(ConversationRole::Assistant),
+        ev_text("Write <\u{ff5c}DSML\u{ff5c}function", 0),
+        ev_text("_calls to call a tool.", 0),
+        ev_block_stop(0),
+        ev_message_stop(StopReason::EndTurn),
+    ];
+    let mut st = StreamState::new().with_text_artifacts(&dsml());
+    let chunks = drive_chunks(&mut st, &middle).expect("stream maps");
+    assert_eq!(
+        visible_content(&chunks),
+        format!("Write {DSML_MARKER} to call a tool.")
+    );
+
+    // A model without artifacts gets exactly the single-chunk mapping, one
+    // chunk per event and nothing held: trailing whitespace, empty deltas and
+    // the marker itself pass as before.
+    let mut events = deepseek_tool_turn(
+        Some("hmm"),
+        &["", "I'll search.", " \n\n", DSML_MARKER],
+        false,
+    );
+    events.insert(1, ev_text("", 1));
+    let legacy = drive(&mut StreamState::new(), &events).expect("legacy maps");
+    for artifacts in [Vec::new(), vec![String::new()]] {
+        let mut st = StreamState::new().with_text_artifacts(&artifacts);
+        let mut chunks = Vec::new();
+        for event in &events {
+            let mut mapped = st
+                .map_event_chunks(event, MODEL, MID, true, RID, t0())
+                .expect("event maps");
+            assert!(mapped.len() <= 1);
+            for chunk in &mut mapped {
+                chunk.created = 0;
+            }
+            chunks.extend(mapped);
+        }
+        assert!(st.finish(MODEL, MID).is_none());
+        assert_eq!(as_json(&chunks), as_json(&legacy));
+    }
+    assert!(visible_content(&legacy).ends_with(DSML_MARKER));
+}
+
+// ===========================================================================
 // Property-based tests — universal invariants of the state machine.
 //
 // These support the coverage goal for `bedrock/stream.rs` (see

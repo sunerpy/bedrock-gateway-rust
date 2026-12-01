@@ -851,3 +851,42 @@ fn no_reasoning_with_tools_is_on_deepseek_v3_1_only() {
         .collect();
     assert_eq!(flagged, vec!["deepseek.v3-v1"]);
 }
+
+/// DeepSeek V3.2's native tool-call marker; U+FF5C is the FULLWIDTH VERTICAL
+/// LINE the model writes, not an ASCII `|`.
+const DSML_MARKER: &str = "<\u{ff5c}DSML\u{ff5c}function_calls";
+
+#[test]
+fn trailing_text_artifacts_parse_as_a_list_of_strings() {
+    let cfg = ModelCapabilityConfig::from_toml_str(
+        "[[model]]\nmatch = \"x.y\"\n[model.params]\ntrailing_text_artifacts = [\"<a>\", \"<b c>\"]\n",
+    )
+    .expect("config must parse");
+    let entry = cfg.entry_for_match("x.y").unwrap();
+    assert_eq!(
+        entry.params.trailing_text_artifacts,
+        Some(vec!["<a>".to_string(), "<b c>".to_string()])
+    );
+    let bare = ModelCapabilityConfig::from_toml_str("[[model]]\nmatch = \"x.y\"\n")
+        .expect("config must parse");
+    assert!(bare.models[0].params.trailing_text_artifacts.is_none());
+}
+
+/// Live 2026-12-01 (us-east-2, also a direct Converse call): DeepSeek V3.2
+/// ends the text block before a toolUse block with this marker.
+#[test]
+fn deepseek_v3_entry_lists_its_tool_call_marker_and_nothing_else_does() {
+    let cfg = load_project_config();
+    let entry = cfg.entry_for_match("deepseek.v3").unwrap();
+    assert_eq!(
+        entry.params.trailing_text_artifacts,
+        Some(vec![DSML_MARKER.to_string()])
+    );
+    let declared: Vec<&str> = cfg
+        .models
+        .iter()
+        .filter(|e| e.params.trailing_text_artifacts.is_some())
+        .map(|e| e.match_pattern.as_str())
+        .collect();
+    assert_eq!(declared, vec!["deepseek.v3"]);
+}

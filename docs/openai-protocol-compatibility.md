@@ -229,6 +229,45 @@ The contract is:
 - Provider errors end with `response.failed`.
 - The stream has no Chat-style `[DONE]` sentinel.
 
+### Trailing text artifacts
+
+Some models leave a fragment of their native tool-call markup at the end of
+the text block that precedes a `toolUse` block. DeepSeek V3.2 on Converse
+writes `"I'll search for that.\n\n<｜DSML｜function_calls"`, sometimes only
+`"\n\n<｜DSML｜function_calls"` (the bars are U+FF5C FULLWIDTH VERTICAL LINE;
+live 2026-12-01, also in a direct Converse call). Bedrock parses the tool call;
+only the text keeps the marker, which clients show and replay. The strings are
+model knowledge in `config/models.toml` (`params.trailing_text_artifacts`, set
+on `deepseek.v3`), and every Converse render path applies one rule from
+`src/bedrock/text_artifacts.rs`: Chat and Responses, streamed and not, on both
+Responses lanes and in the web search loop.
+
+- A text block that ends with an artifact, optionally followed by whitespace,
+  loses the artifact, the whitespace after it and the whitespace directly
+  before it. An artifact elsewhere in the block stays.
+- A block that held nothing but an artifact is no text: Chat sends no
+  `content` for it (an earlier text block's text stays), and Responses opens
+  no message item or `output_text` part for it.
+- A stream cannot know that a delta starts an artifact, so it holds back only
+  the tail that could still become one: trailing whitespace, a suffix that is
+  the start of an artifact, or a whole artifact followed by whitespace, each
+  with the whitespace before it. The next text delta of the block releases
+  what it disambiguates. The block ends at its `contentBlockStop`, a block
+  start (the `toolUse` block), a delta of another block, `messageStop`,
+  `metadata` or the end of the stream, whichever comes first; there a held
+  whole artifact is dropped and anything else is sent. Chat sends it as its
+  own content chunk before the chunk of the event that ended the block;
+  Responses streams it as an `output_text.delta` before that event's items.
+- Held-back text opens neither the Responses message item nor its part.
+  `response.output_text.done`, `response.content_part.done`,
+  `response.output_item.done` and `response.completed` carry exactly the
+  concatenated deltas, so the streamed text equals the non-stream text.
+- The web search loop cuts every step's message, streamed or not, so its
+  continuations and the client's replay carry the cut text.
+- The mantle passthrough lanes never reach the rule. A model without the list
+  renders byte for byte as before: no text is held back and every event maps
+  to the same chunk or events.
+
 ### Responses tool search (client-executed)
 
 `{"type":"tool_search","execution":"client"}` and the `tool_search_call` /
@@ -438,6 +477,7 @@ Tests must cover both non-streaming and streaming variants where applicable:
 | Responses state | `store`, `previous_response_id`, and unresolved item references remain non-fatal and stateless |
 | Responses replayed hosted calls | `web_search_call` and `image_generation_call` input items add nothing on the Converse and tool-search lanes; the turns around them keep their order, merging, and reasoning boundaries |
 | Responses tool search | the zuno golden requests map to the expected Messages bodies; `tool_search_call` done-only stream; loaded-tool `function_call` with namespace; refusal and max-token stops leave the call incomplete |
+| Trailing text artifacts | DeepSeek's marker is cut on Chat and Responses, streamed and not, split at every boundary over two and three deltas; a text block of only the marker leaves no Chat `content` and no Responses message item while the tool call stays intact; held text opens no message item and every done event and `response.completed` equal the deltas; a false start and a marker in the middle of a block stay in order; the web search loop's answer and continuations carry no marker; a model without the list is unchanged |
 | Responses web search | requests that do not declare it keep the single-call bytes; the declaration rules (header, backend, capability, sticky marks, first declaration); the frozen tool's position and the reserved name; search-only, parallel and mixed steps on both lanes, streamed and not; the loop's continuation equals the replay's rebuild (tools, system, message prefix); carrier and marker codecs; refused, failed and invalid calls; the per-answer count across continuations; the step limit, the output budget, `max_tokens`, a content-filter stop and an empty answer after a search end `completed` with the gateway message; the step limit without a search names the gate; a tool loop with unmarked thinking does not declare the tool; the continuation turn of an input that ends on an assistant item stays in every step; gateway searches without a carrier count toward the answer; stream event order and unique ids; `invalid_prompt` for a later binding error; mantle drops the gateway's items |
 | Mantle | byte-exact passthrough and mid-stream truncation behavior |
 | AI SDK fixtures | current `@ai-sdk/openai-compatible` Chat and `@ai-sdk/openai` Responses shapes |

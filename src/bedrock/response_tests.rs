@@ -996,3 +996,131 @@ fn serialized_top_level_keys_are_openai_only() {
         assert!(allowed.contains(&key.as_str()), "unexpected key: {key}");
     }
 }
+
+// -- trailing text artifacts (DeepSeek V3.2's tool-call marker) ------------
+
+/// DeepSeek V3.2's tool-call marker (U+FF5C FULLWIDTH VERTICAL LINE).
+const DSML_MARKER: &str = "<\u{ff5c}DSML\u{ff5c}function_calls";
+const DEEPSEEK: &str = "deepseek.v3.2";
+
+fn dsml() -> Vec<String> {
+    vec![DSML_MARKER.to_string()]
+}
+
+/// A DeepSeek tool-call turn: `blocks` (text or reasoning) then one
+/// `web_search` call, stopped for the tool.
+fn deepseek_tool_turn(blocks: Vec<Value>) -> Value {
+    let mut content = blocks;
+    content.push(json!({ "toolUse": {
+        "toolUseId": "tooluse_1", "name": "web_search", "input": { "query": "rust" }
+    } }));
+    json!({
+        "output": { "message": { "role": "assistant", "content": content } },
+        "stopReason": "tool_use",
+        "usage": { "inputTokens": 10, "outputTokens": 5, "totalTokens": 15 }
+    })
+}
+
+fn deepseek_response(output: &Value) -> ChatResponse {
+    from_converse_output_with_text_artifacts(output, DEEPSEEK, "id", None, false, &dsml())
+        .expect("map")
+}
+
+fn assert_search_call(resp: &ChatResponse) {
+    let choice = &resp.choices[0];
+    assert_eq!(choice.finish_reason.as_deref(), Some("tool_calls"));
+    let calls = choice.message.tool_calls.as_ref().expect("tool call");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id.as_deref(), Some("tooluse_1"));
+    assert_eq!(calls[0].function.name.as_deref(), Some("web_search"));
+    assert_eq!(calls[0].function.arguments, r#"{"query":"rust"}"#);
+}
+
+#[test]
+fn deepseek_marker_is_cut_from_the_text_before_a_tool_call() {
+    for text in [
+        format!("I'll search for that.\n\n{DSML_MARKER}"),
+        format!("I'll search for that. {DSML_MARKER}\n"),
+    ] {
+        let resp = deepseek_response(&deepseek_tool_turn(vec![json!({ "text": text })]));
+        assert_eq!(
+            resp.choices[0].message.content.as_deref(),
+            Some("I'll search for that."),
+            "{text:?}"
+        );
+        assert_search_call(&resp);
+    }
+}
+
+#[test]
+fn deepseek_text_of_only_the_marker_is_no_content() {
+    let resp = deepseek_response(&deepseek_tool_turn(vec![
+        json!({ "text": format!("\n\n{DSML_MARKER}") }),
+    ]));
+    assert!(
+        resp.choices[0].message.content.is_none(),
+        "{:?}",
+        resp.choices[0].message.content
+    );
+    assert_search_call(&resp);
+}
+
+#[test]
+fn deepseek_marker_only_block_is_no_text_after_an_earlier_block() {
+    // The last text block wins, but a block that held only the marker is no
+    // text: the earlier block's text stays.
+    let resp = deepseek_response(&deepseek_tool_turn(vec![
+        json!({ "text": "Searching now." }),
+        json!({ "text": format!("\n\n{DSML_MARKER}") }),
+    ]));
+    assert_eq!(
+        resp.choices[0].message.content.as_deref(),
+        Some("Searching now.")
+    );
+    assert_search_call(&resp);
+}
+
+#[test]
+fn deepseek_reasoning_stays_inline_when_the_text_was_only_the_marker() {
+    let resp = deepseek_response(&deepseek_tool_turn(vec![
+        json!({ "reasoningContent": { "reasoningText": { "text": "Need a search." } } }),
+        json!({ "text": format!("\n\n{DSML_MARKER}") }),
+    ]));
+    assert_eq!(
+        resp.choices[0].message.content.as_deref(),
+        Some("<think>Need a search.</think>")
+    );
+    assert_search_call(&resp);
+}
+
+#[test]
+fn text_artifacts_leave_other_text_alone() {
+    // The marker in the middle of a block stays.
+    let middle = format!("Write {DSML_MARKER} to call a tool.");
+    let output = json!({
+        "output": { "message": { "content": [{ "text": middle }] } },
+        "stopReason": "end_turn",
+        "usage": { "inputTokens": 1, "outputTokens": 1, "totalTokens": 2 }
+    });
+    let resp = deepseek_response(&output);
+    assert_eq!(
+        resp.choices[0].message.content.as_deref(),
+        Some(middle.as_str())
+    );
+
+    // A model without artifacts keeps everything, the marker included.
+    let ending = format!("I'll search.\n\n{DSML_MARKER}");
+    let output = deepseek_tool_turn(vec![json!({ "text": ending })]);
+    let plain = from_converse_output(&output, "m", "id", None, true).expect("map");
+    assert_eq!(
+        plain.choices[0].message.content.as_deref(),
+        Some(ending.as_str())
+    );
+    let none =
+        from_converse_output_with_text_artifacts(&output, "m", "id", None, true, &[]).expect("map");
+    let mut a = serde_json::to_value(&plain).unwrap();
+    let mut b = serde_json::to_value(&none).unwrap();
+    a["created"] = json!(0);
+    b["created"] = json!(0);
+    assert_eq!(a, b);
+}

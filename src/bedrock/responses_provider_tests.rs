@@ -867,7 +867,12 @@ async fn tool_search_answers_map_to_zuno_items() {
     }))
     .unwrap();
     let response = from_converse_output_to_responses_with_tools(
-        &search, &req, &req.model, "resp_x", &registry,
+        &search,
+        &req,
+        &req.model,
+        "resp_x",
+        &registry,
+        &[],
     )
     .unwrap();
     let item = serde_json::to_value(&response.output[0]).unwrap();
@@ -887,9 +892,15 @@ async fn tool_search_answers_map_to_zuno_items() {
         "usage": { "input_tokens": 10, "output_tokens": 5 }
     }))
     .unwrap();
-    let response =
-        from_converse_output_to_responses_with_tools(&call, &req, &req.model, "resp_x", &registry)
-            .unwrap();
+    let response = from_converse_output_to_responses_with_tools(
+        &call,
+        &req,
+        &req.model,
+        "resp_x",
+        &registry,
+        &[],
+    )
+    .unwrap();
     let item = serde_json::to_value(&response.output[0]).unwrap();
     assert_eq!(item["type"], "function_call");
     assert_eq!(item["name"], "ticket_search");
@@ -1135,7 +1146,12 @@ async fn tool_search_top_level_function_round_trips_bare_name() {
     }))
     .unwrap();
     let response = from_converse_output_to_responses_with_tools(
-        &answer, &req, &req.model, "resp_x", &registry,
+        &answer,
+        &req,
+        &req.model,
+        "resp_x",
+        &registry,
+        &[],
     )
     .unwrap();
     let item = serde_json::to_value(&response.output[0]).unwrap();

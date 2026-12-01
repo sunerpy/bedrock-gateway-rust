@@ -3311,6 +3311,105 @@ async fn cache_strip_retry_on_continuation() {
 }
 
 // ---------------------------------------------------------------------------
+// DeepSeek V3.2's tool-call marker (params.trailing_text_artifacts)
+// ---------------------------------------------------------------------------
+
+/// DeepSeek V3.2's tool-call marker (U+FF5C FULLWIDTH VERTICAL LINE).
+const DSML_MARKER: &str = "<\u{ff5c}DSML\u{ff5c}function_calls";
+
+/// A provider on the shipped registry, where DeepSeek may also run the
+/// gateway's web search (the shipped flag is on Claude only).
+fn deepseek_search_provider(search: &Arc<FakeSearch>) -> BedrockResponsesProvider {
+    let mut config = ModelCapabilityConfig::load("config/models.toml").expect("config/models.toml");
+    config
+        .models
+        .iter_mut()
+        .find(|entry| entry.match_pattern == "deepseek.v3")
+        .expect("deepseek.v3 entry")
+        .capabilities
+        .push(crate::config::Capability::WebSearch);
+    BedrockResponsesProvider::new(
+        BedrockClients::new(&offline_sdk_config(None)),
+        Arc::new(ConfigModelCapabilities::new(config)),
+        Arc::new(RegionRoutingConfig::default()),
+        Arc::new(NoImages),
+        Arc::new(test_settings()),
+        Arc::new(CacheSupportRegistry::new()),
+        Some(search.clone() as Arc<dyn WebSearchBackend>),
+        limits(),
+    )
+}
+
+/// Live 2026-12-01: every search step's preamble ended with the marker, so
+/// the final answer carried one per step. Each step's message is cut now, a
+/// step whose text was only the marker has none, and no continuation sends
+/// the marker back to Bedrock.
+#[tokio::test]
+async fn deepseek_answer_after_searches_has_no_tool_call_marker() {
+    for path in [Path::Converse, Path::ConverseStream] {
+        let search = FakeSearch::new(vec![
+            results(&[("A", "https://a.example/", "a")]),
+            results(&[("B", "https://b.example/", "b")]),
+        ]);
+        let provider = deepseek_search_provider(&search);
+        let mut request = request_1(false);
+        request.model = "deepseek.v3.2".to_string();
+        let req = normalized(request, WebSearchHeader::On);
+        let answer = "Two launches: [A](https://a.example/) and [B](https://b.example/).";
+        let steps = [
+            output(
+                vec![
+                    say(&format!("I'll search for that.\n\n{DSML_MARKER}")),
+                    search_call("tooluse_ws_1", "AWS news"),
+                ],
+                "tool_use",
+                (100, 20),
+            ),
+            output(
+                vec![
+                    say(&format!("\n\n{DSML_MARKER}")),
+                    search_call("tooluse_ws_2", "Bedrock news"),
+                ],
+                "tool_use",
+                (150, 20),
+            ),
+            output(vec![say(answer)], "end_turn", (200, 30)),
+        ];
+        let run = run_on(path, &provider, &req, &steps).await.unwrap();
+        assert_eq!(run.response().status, "completed", "{path:?}");
+        assert_eq!(
+            search.queries(),
+            vec!["AWS news", "Bedrock news"],
+            "{path:?}"
+        );
+        let messages: Vec<String> = run
+            .output()
+            .iter()
+            .filter(|item| item["type"] == "message")
+            .map(|item| item["content"][0]["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(messages, vec!["I'll search for that.", answer], "{path:?}");
+        assert!(
+            !serde_json::to_string(&run.output())
+                .unwrap()
+                .contains("DSML"),
+            "{path:?}"
+        );
+        assert!(
+            !serde_json::to_string(&run.events).unwrap().contains("DSML"),
+            "{path:?}: a stream event carries the marker"
+        );
+        assert_eq!(run.sent.len(), 3, "{path:?}");
+        for sent in &run.sent {
+            assert!(
+                !sent.body.to_string().contains("DSML"),
+                "{path:?}: a continuation sends the marker back"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Requests that do not declare the tool (§0 item 1)
 // ---------------------------------------------------------------------------
 
@@ -3435,6 +3534,7 @@ async fn undeclared_requests_never_reach_the_loop() {
             &req.request.model,
             &response.id,
             &registry,
+            &[],
         )
         .unwrap();
         let mut got = serde_json::to_value(&response).unwrap();

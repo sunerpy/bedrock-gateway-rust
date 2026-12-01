@@ -1,0 +1,10 @@
+{"messageStart": {"role": "assistant"}}
+{"contentBlockDelta": {"text": "I'll search for that.", "contentBlockIndex": 0}}
+{"contentBlockDelta": {"text": "\n\n<｜DSML", "contentBlockIndex": 0}}
+{"contentBlockDelta": {"text": "｜function_calls", "contentBlockIndex": 0}}
+{"contentBlockStop": {"contentBlockIndex": 0}}
+{"contentBlockStart": {"toolUse": {"toolUseId": "tooluse_1", "name": "web_search"}, "contentBlockIndex": 1}}
+{"contentBlockDelta": {"toolUseInput": "{\"query\":\"rust release\"}", "contentBlockIndex": 1}}
+{"contentBlockStop": {"contentBlockIndex": 1}}
+{"messageStop": {"stopReason": "tool_use"}}
+{"metadata": {"usage": {"inputTokens": 120, "outputTokens": 25, "totalTokens": 145}}}

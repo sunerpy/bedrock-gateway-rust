@@ -80,6 +80,7 @@ fn custom_and_client_shell_tools_preserve_responses_item_types() {
             "m",
             "resp_tools",
             &registry,
+            &[],
         )
         .expect("map");
         match &response.output[0] {
@@ -448,5 +449,141 @@ fn output_text_part_always_serializes_annotations_as_empty_array() {
     assert!(
         s.contains("\"annotations\":[]"),
         "serialized JSON must contain annotations:[] : {s}"
+    );
+}
+
+// -- trailing text artifacts (DeepSeek V3.2's tool-call marker) ------------
+
+/// DeepSeek V3.2's tool-call marker (U+FF5C FULLWIDTH VERTICAL LINE).
+const DSML_MARKER: &str = "<\u{ff5c}DSML\u{ff5c}function_calls";
+
+fn dsml() -> Vec<String> {
+    vec![DSML_MARKER.to_string()]
+}
+
+/// A DeepSeek tool-call turn: `blocks` then one `web_search` call.
+fn deepseek_tool_turn(blocks: Vec<Value>) -> Value {
+    let mut content = blocks;
+    content.push(json!({ "toolUse": {
+        "toolUseId": "tooluse_1", "name": "web_search", "input": { "query": "rust" }
+    } }));
+    json!({
+        "output": { "message": { "role": "assistant", "content": content } },
+        "stopReason": "tool_use",
+        "usage": { "inputTokens": 10, "outputTokens": 5, "totalTokens": 15 }
+    })
+}
+
+fn deepseek_output(output: &Value, artifacts: &[String]) -> Vec<Value> {
+    let response = from_converse_output_to_responses_with_tools(
+        output,
+        &req(),
+        "deepseek.v3.2",
+        "resp_ds",
+        &ResponsesToolRegistry::default(),
+        artifacts,
+    )
+    .expect("map");
+    response
+        .output
+        .iter()
+        .map(|item| serde_json::to_value(item).unwrap())
+        .collect()
+}
+
+fn assert_search_call(item: &Value) {
+    assert_eq!(item["type"], "function_call");
+    assert_eq!(item["call_id"], "tooluse_1");
+    assert_eq!(item["name"], "web_search");
+    assert_eq!(item["arguments"], r#"{"query":"rust"}"#);
+}
+
+#[test]
+fn deepseek_marker_is_cut_from_the_message_before_a_function_call() {
+    let text = format!("I'll search for that.\n\n{DSML_MARKER}");
+    let output = deepseek_output(&deepseek_tool_turn(vec![json!({ "text": text })]), &dsml());
+    assert_eq!(output.len(), 2, "{output:?}");
+    assert_eq!(output[0]["type"], "message");
+    assert_eq!(output[0]["id"], "msg_ds");
+    assert_eq!(output[0]["content"][0]["text"], "I'll search for that.");
+    assert_search_call(&output[1]);
+}
+
+#[test]
+fn deepseek_marker_only_text_has_no_message_item() {
+    let output = deepseek_output(
+        &deepseek_tool_turn(vec![json!({ "text": format!("\n\n{DSML_MARKER}") })]),
+        &dsml(),
+    );
+    assert_eq!(output.len(), 1, "{output:?}");
+    assert_search_call(&output[0]);
+
+    let output = deepseek_output(
+        &deepseek_tool_turn(vec![
+            json!({ "reasoningContent": { "reasoningText": { "text": "Need a search." } } }),
+            json!({ "text": format!("\n\n{DSML_MARKER}") }),
+        ]),
+        &dsml(),
+    );
+    let types: Vec<&str> = output.iter().map(|i| i["type"].as_str().unwrap()).collect();
+    assert_eq!(types, vec!["reasoning", "function_call"]);
+}
+
+#[test]
+fn every_text_block_loses_its_own_marker() {
+    let output = deepseek_output(
+        &deepseek_tool_turn(vec![
+            json!({ "text": format!("One.\n{DSML_MARKER}") }),
+            json!({ "text": format!(" Two. {DSML_MARKER}\n") }),
+        ]),
+        &dsml(),
+    );
+    assert_eq!(output[0]["content"][0]["text"], "One. Two.");
+    assert_search_call(&output[1]);
+}
+
+#[test]
+fn text_artifacts_leave_other_responses_unchanged() {
+    // The marker in the middle of a block stays.
+    let middle = format!("Write {DSML_MARKER} to call a tool.");
+    let output = deepseek_output(
+        &deepseek_tool_turn(vec![json!({ "text": middle })]),
+        &dsml(),
+    );
+    assert_eq!(output[0]["content"][0]["text"], middle.as_str());
+
+    // Without artifacts the text keeps the marker, as before.
+    let ending = format!("I'll search.\n\n{DSML_MARKER}");
+    let turn = deepseek_tool_turn(vec![json!({ "text": ending })]);
+    let output = deepseek_output(&turn, &[]);
+    assert_eq!(output[0]["content"][0]["text"], ending.as_str());
+    let public =
+        from_converse_output_to_responses(&turn, &req(), "deepseek.v3.2", "resp_ds").expect("map");
+    let public: Vec<Value> = public
+        .output
+        .iter()
+        .map(|item| serde_json::to_value(item).unwrap())
+        .collect();
+    assert_eq!(public, output);
+}
+
+#[test]
+fn map_step_cuts_the_marker_from_the_step_text() {
+    let ids = StepItemIds::for_step("resp_ds", 1);
+    let turn = deepseek_tool_turn(vec![
+        json!({ "text": format!("Checking.\n\n{DSML_MARKER}") }),
+    ]);
+    let mapped = map_step(&turn, &ids, true, &dsml()).expect("map step");
+    assert_eq!(mapped.text, "Checking.");
+    assert_eq!(mapped.tool_uses.len(), 1);
+    assert_eq!(mapped.tool_uses[0].name, "web_search");
+
+    let only = deepseek_tool_turn(vec![json!({ "text": format!("\n\n{DSML_MARKER}") })]);
+    assert_eq!(map_step(&only, &ids, true, &dsml()).unwrap().text, "");
+
+    // Without artifacts the step text is unchanged.
+    assert_eq!(
+        map_step(&turn, &ids, true, &[]).unwrap().text,
+        format!("Checking.\n\n{DSML_MARKER}")
     );
 }

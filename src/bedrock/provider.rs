@@ -982,6 +982,13 @@ impl BedrockChatProvider {
             .requires_signature_replay()
     }
 
+    /// The literal strings the response mappers cut from the end of each text
+    /// block for this request's model (`params.trailing_text_artifacts`);
+    /// empty for every model that declares none.
+    fn text_artifacts(&self, req: &NormalizedChatRequest) -> Vec<String> {
+        self.caps.trailing_text_artifacts(&req.resolved_model)
+    }
+
     /// Resolve a per-request region override from the region-routing table.
     ///
     /// `None` means "use the home-region client and the original model id". When
@@ -1163,12 +1170,13 @@ impl ChatProvider for BedrockChatProvider {
         // the parity-tested pure mapper.
         let output_json = converse_output_to_json(&output);
         let message_id = format!("chatcmpl-{}", req_id());
-        response::from_converse_output(
+        response::from_converse_output_with_text_artifacts(
             &output_json,
             &req.request.model,
             &message_id,
             Some(&self.capsule),
             self.signed_reasoning_required(req),
+            &self.text_artifacts(req),
         )
     }
 
@@ -1207,6 +1215,7 @@ impl ChatProvider for BedrockChatProvider {
             req.received_at,
             Some(Arc::clone(&self.capsule)),
             self.signed_reasoning_required(req),
+            self.text_artifacts(req),
         ))
     }
 }

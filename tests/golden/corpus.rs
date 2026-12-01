@@ -7,8 +7,9 @@
 //!
 //! Everything here runs OFFLINE — no AWS credentials, no network. Translation,
 //! reasoning, tool, cache, response, and embedding paths are pure functions over
-//! JSON; the streaming path drives the pure `StreamState::map_event` state
-//! machine using SDK events reconstructed from a compact JSONL fixture shape.
+//! JSON; the streaming path drives the pure `StreamState` state machine
+//! (`map_event_chunks` + `finish`) using SDK events reconstructed from a
+//! compact JSONL fixture shape.
 //!
 //! The fixtures encode the AGREED behaviour ported line-by-line from the
 //! Python reference (`.legacy-python/src/api/models/bedrock.py`).
@@ -311,13 +312,23 @@ async fn translation_response_format_json_schema() {
 // ===========================================================================
 
 /// Run a response fixture: load `(bedrock_output, expected_openai_response)`,
-/// drive `from_converse_output`, serialize, and assert semantic parity. Volatile
+/// drive `from_converse_output_with_text_artifacts` with the model's trailing
+/// text artifacts from the shipped registry (none for most models), as the
+/// provider does, serialize, and assert semantic parity. Volatile
 /// `id`/`created` are ignored by the comparator.
 fn run_response(case: &str, model: &str, extra_ignore: &[&str]) {
     let bedrock_output = load_json(format!("response/{case}/bedrock_output.json"));
     let expected = load_json(format!("response/{case}/expected_openai_response.json"));
-    let resp = response::from_converse_output(&bedrock_output, model, "chatcmpl-x", None, true)
-        .expect("from_converse_output");
+    let artifacts = caps().trailing_text_artifacts(model);
+    let resp = response::from_converse_output_with_text_artifacts(
+        &bedrock_output,
+        model,
+        "chatcmpl-x",
+        None,
+        true,
+        &artifacts,
+    )
+    .expect("from_converse_output");
     let actual = serde_json::to_value(&resp).expect("serialize ChatResponse");
 
     let mut ignore: Vec<&str> = DEFAULT_VOLATILE_FIELDS.to_vec();
@@ -400,6 +411,14 @@ fn response_usage_fallback_no_total() {
         "anthropic.claude-3-sonnet-v1:0",
         &[],
     );
+}
+
+#[test]
+fn response_deepseek_tool_call_marker() {
+    // DeepSeek V3.2 ends the text before a toolUse block with its tool-call
+    // marker (live, 2026-12-01); the registry's trailing_text_artifacts for
+    // `deepseek.v3` cut it and the tool call stays as it is.
+    run_response("deepseek_tool_call_marker", "deepseek.v3.2", &[]);
 }
 
 // ===========================================================================
@@ -540,13 +559,16 @@ mod stream_events {
 }
 
 /// Run a streaming fixture: load the Bedrock JSONL event stream, drive
-/// `StreamState::map_event` per event, append the router's terminal `[DONE]`,
-/// and assert SSE parity (count + event-type ordering + per-chunk values).
+/// `StreamState::map_event_chunks` per event and `finish` at the end, as the
+/// stream driver does, with the model's trailing text artifacts from the
+/// shipped registry (none for most models). Append the router's terminal
+/// `[DONE]` and assert SSE parity (count + event-type ordering + per-chunk
+/// values).
 fn run_stream(case: &str, model: &str, include_usage: bool, extra_ignore: &[&str]) {
     use bedrock_gateway_rust::bedrock::stream::StreamState;
 
     let fx = load_stream_fixture(case);
-    let mut state = StreamState::new();
+    let mut state = StreamState::new().with_text_artifacts(&caps().trailing_text_artifacts(model));
     let mut actual: Vec<StreamEvent> = Vec::new();
 
     for (lineno, raw) in fx.bedrock_events.lines().enumerate() {
@@ -557,8 +579,8 @@ fn run_stream(case: &str, model: &str, include_usage: bool, extra_ignore: &[&str
         let value: Value = serde_json::from_str(line)
             .unwrap_or_else(|e| panic!("case {case} line {}: bad JSON: {e}", lineno + 1));
         let event = stream_events::build(&value);
-        if let Some(chunk) = state
-            .map_event(
+        for chunk in state
+            .map_event_chunks(
                 &event,
                 model,
                 "chatcmpl-x",
@@ -571,6 +593,11 @@ fn run_stream(case: &str, model: &str, include_usage: bool, extra_ignore: &[&str
             let payload = serde_json::to_value(&chunk).expect("serialize chunk");
             actual.push(payload_to_event(payload));
         }
+    }
+    // The driver flushes a text tail still held back when the stream ends.
+    if let Some(chunk) = state.finish(model, "chatcmpl-x") {
+        let payload = serde_json::to_value(&chunk).expect("serialize chunk");
+        actual.push(payload_to_event(payload));
     }
     // The router appends the terminal `data: [DONE]` once the stream ends.
     actual.push(StreamEvent {
@@ -649,6 +676,13 @@ fn stream_tool_use_sequence() {
         true,
         &[],
     );
+}
+
+#[test]
+fn stream_deepseek_tool_call_marker() {
+    // The marker arrives split over two deltas after the text; the stream
+    // holds it back and drops it at the text block's stop.
+    run_stream("deepseek_tool_call_marker", "deepseek.v3.2", true, &[]);
 }
 
 #[test]

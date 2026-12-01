@@ -137,6 +137,19 @@
 #   openai_effort); a level the table leaves out is sent verbatim, and
 #   budget_tokens ignores the table. An unknown key fails the parse. Like every
 #   parameter it comes from the first matching entry only.
+#
+# trailing_text_artifacts — optional [model.params] list of literal strings a
+#   model leaves at the end of a text block, such as a fragment of its native
+#   tool-call markup before a toolUse block. When a text block ends with one,
+#   optionally followed by whitespace, every Converse render path (Chat and
+#   Responses, stream and non-stream, and the web search loop) cuts it off with
+#   the whitespace around it; a block that held nothing else counts as no text.
+#   A string that is not at the end of its block is kept. A stream holds back
+#   only the tail that could still turn into one (trailing whitespace, a
+#   partial match) until the next text or the end of the block. Entries are
+#   matched literally after trimming their surrounding whitespace. Mantle
+#   passthrough is untouched, and a model without the list renders unchanged.
+#   Like every parameter it comes from the first matching entry only.
 
 # anthropic_beta header value injected when a model carries the context_1m_beta
 # capability — this opt-in token enables the 1-million-token context window.
@@ -539,6 +552,13 @@ capabilities = []
 [model.params]
 reasoning_path = "deepseek_string"
 reasoning_effort_map = { none = "none", minimal = "none", low = "high", medium = "high", high = "high", xhigh = "high", max = "high" }
+# Live (2026-12-01, us-east-2, also in a direct Converse call): V3.2 ends the
+# text block before a toolUse block with a fragment of its native tool-call
+# markup, "I'll search for that.\n\n<｜DSML｜function_calls" or only
+# "\n\n<｜DSML｜function_calls". The bars are U+FF5C FULLWIDTH VERTICAL LINE,
+# hence the escapes. Bedrock still parses the tool call; only the text keeps
+# the marker, which clients show and replay. V3.1 does not emit it.
+trailing_text_artifacts = ["<\uFF5CDSML\uFF5Cfunction_calls"]
 
 [[model]]
 # DeepSeek V3.1 only ("deepseek.v3.2" does not contain this substring). Live

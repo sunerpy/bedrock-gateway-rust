@@ -541,6 +541,25 @@ async fn chat_assemble_sends_no_reasoning_to_glm_5_3() {
     }
 }
 
+#[tokio::test]
+async fn text_artifacts_follow_the_resolved_model() {
+    // Both Chat mappers get the artifacts of the request's resolved model.
+    let provider = project_config_provider().await;
+    let deepseek = effort_request("deepseek.v3.2", ReasoningEffort::Medium, true);
+    assert_eq!(
+        provider.text_artifacts(&deepseek),
+        vec!["<\u{ff5c}DSML\u{ff5c}function_calls".to_string()]
+    );
+    let claude = effort_request(
+        "global.anthropic.claude-sonnet-5-5",
+        ReasoningEffort::Medium,
+        true,
+    );
+    assert!(provider.text_artifacts(&claude).is_empty());
+    // A capabilities source that does not implement the method has none.
+    assert!(test_provider().await.text_artifacts(&deepseek).is_empty());
+}
+
 // ----- json_to_document / document_to_json round trips -------------------
 
 #[test]

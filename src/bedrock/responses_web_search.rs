@@ -859,11 +859,12 @@ pub(crate) async fn respond(
     };
     let mut state = LoopState::start(&ctx, &plan).await?;
     let max_calls = provider.web_search_limits().max_calls;
+    let text_artifacts = provider.caps().trailing_text_artifacts(&req.resolved_model);
     let (status, incomplete_details) = loop {
         let output = state.send_step(&ctx).await?;
         let ids = StepItemIds::for_step(&response_id, state.step);
         let step = state.step;
-        let mapped = map_step(&output, &ids, true)?;
+        let mapped = map_step(&output, &ids, true, &text_artifacts)?;
         state
             .usage
             .add_step(mapped.usage.as_ref(), mapped.reasoning_tokens);
@@ -1186,6 +1187,7 @@ pub(crate) async fn respond_stream(
         (state, first)
     };
     let gate = plan.gate;
+    let text_artifacts = provider.caps().trailing_text_artifacts(&req.resolved_model);
     let s = stream! {
         let ctx = Ctx {
             provider: &provider,
@@ -1243,7 +1245,8 @@ pub(crate) async fn respond_stream(
                     started,
                     citations: Some(Arc::new(state.sources.clone())),
                 },
-            );
+            )
+            .with_text_artifacts(&text_artifacts);
             // The step's reasoning and message items, in done order.
             let mut done_items: Vec<ResponseOutputItem> = Vec::new();
             let mut failure: Option<AppError> = None;

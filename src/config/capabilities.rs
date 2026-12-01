@@ -245,6 +245,11 @@ pub struct ModelParams {
     /// (available everywhere); a non-empty list restricts the model to those
     /// regions, enabling startup validation and per-request 400 on a mismatch.
     pub available_regions: Option<Vec<String>>,
+    /// Literal strings this model leaves at the end of a text block (a
+    /// fragment of its native tool-call markup) that the Converse render
+    /// paths cut off, with the whitespace around them. `None` changes
+    /// nothing. The rule lives in `crate::bedrock::text_artifacts`.
+    pub trailing_text_artifacts: Option<Vec<String>>,
 }
 
 /// A single declarative model entry from `config/models.toml`.

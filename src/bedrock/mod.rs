@@ -44,6 +44,8 @@ pub mod response;
 
 pub mod stream;
 
+pub mod text_artifacts;
+
 pub mod tokens;
 
 pub mod tools;

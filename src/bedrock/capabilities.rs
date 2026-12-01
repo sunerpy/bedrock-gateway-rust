@@ -307,6 +307,15 @@ impl ModelCapabilities for ConfigModelCapabilities {
             .entry_for_match(&canonical)
             .and_then(|e| e.params.available_regions.clone())
     }
+
+    fn trailing_text_artifacts(&self, model: &str) -> Vec<String> {
+        // Like `beta_headers`: the first matching entry only, no default.
+        let resolved = self.resolve_foundation(model);
+        let model_lower = resolved.to_lowercase();
+        self.matching_entry(&model_lower)
+            .and_then(|e| e.params.trailing_text_artifacts.clone())
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]

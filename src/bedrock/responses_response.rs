@@ -41,6 +41,7 @@ use crate::bedrock::responses_translate::{
     encode_reasoning_envelope, encode_reasoning_envelope_with, ResponsesToolKind,
     ResponsesToolRegistry, WEB_SEARCH_MARK,
 };
+use crate::bedrock::text_artifacts::strip_trailing;
 use crate::bedrock::tokens::{compute_token_usage, estimate_reasoning_tokens};
 use crate::bedrock::web_search::{web_search_call_id, Source};
 use crate::error::AppError;
@@ -87,15 +88,19 @@ pub fn from_converse_output_to_responses(
         model,
         response_id,
         &ResponsesToolRegistry::default(),
+        &[],
     )
 }
 
+/// [`from_converse_output_to_responses`] with the request's tool registry and
+/// the model's trailing text artifacts (`params.trailing_text_artifacts`).
 pub(crate) fn from_converse_output_to_responses_with_tools(
     output: &Value,
     req: &ResponsesRequest,
     model: &str,
     response_id: &str,
     tool_registry: &ResponsesToolRegistry,
+    text_artifacts: &[String],
 ) -> Result<ResponsesResponse, AppError> {
     let content = output
         .get("output")
@@ -139,7 +144,8 @@ pub(crate) fn from_converse_output_to_responses_with_tools(
     // DECOUPLED from stopReason (#8): a max_tokens / malformed_tool_use
     // truncation still surfaces whatever toolUse blocks landed. A message text
     // item is emitted when text exists (spec order: reasoning, message text,
-    // then function_call items).
+    // then function_call items). Each text block loses the model's trailing
+    // artifact first, so a block that held only one adds no text.
     let mut text = String::new();
     let mut tool_items: Vec<ResponseOutputItem> = Vec::new();
     for c in content {
@@ -171,7 +177,7 @@ pub(crate) fn from_converse_output_to_responses_with_tools(
                 status,
             ));
         } else if let Some(t) = c.get("text").and_then(Value::as_str) {
-            text.push_str(t);
+            text.push_str(strip_trailing(t, text_artifacts).unwrap_or(t));
         }
     }
 
@@ -404,7 +410,8 @@ pub(crate) struct StepToolUse {
 pub(crate) struct MappedStep {
     /// The step's reasoning item (summary and envelope), when it has reasoning.
     pub reasoning: Option<ResponseOutputItem>,
-    /// Every text block of the step, concatenated.
+    /// Every text block of the step, each without the model's trailing text
+    /// artifact, concatenated.
     pub text: String,
     pub tool_uses: Vec<StepToolUse>,
     pub stop_reason: Option<String>,
@@ -415,7 +422,8 @@ pub(crate) struct MappedStep {
 
 /// Map one Bedrock Converse output (Converse-shaped JSON, also what the
 /// InvokeModel lane converts to) of a step. `mark` writes the web search mark
-/// into the reasoning envelope.
+/// into the reasoning envelope; `text_artifacts` are cut from the end of each
+/// text block, as in [`from_converse_output_to_responses_with_tools`].
 ///
 /// # Errors
 /// [`AppError::Internal`] when the output has no `output.message.content`
@@ -424,6 +432,7 @@ pub(crate) fn map_step(
     output: &Value,
     ids: &StepItemIds,
     mark: bool,
+    text_artifacts: &[String],
 ) -> Result<MappedStep, AppError> {
     let content = output
         .pointer("/output/message/content")
@@ -460,7 +469,7 @@ pub(crate) fn map_step(
                 input: tool_use.get("input").cloned().unwrap_or(Value::Null),
             });
         } else if let Some(t) = block.get("text").and_then(Value::as_str) {
-            text.push_str(t);
+            text.push_str(strip_trailing(t, text_artifacts).unwrap_or(t));
         }
     }
     Ok(MappedStep {
