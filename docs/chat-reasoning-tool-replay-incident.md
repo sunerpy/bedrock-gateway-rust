@@ -72,7 +72,9 @@ HMAC 覆盖 capsule 前缀和 payload。客户端可以透明保存并回传 cap
 1. 累积同一 Bedrock content block 的推理文本、签名或 redacted bytes；
 2. 正常收到 `ContentBlockStop` 时完成该推理块；
 3. 如果工具块先开始，把工具边界视为推理块的隐式结束；
-4. 若只收到推理文本但没有签名，立即失败，不能发送不可重放的工具 ID；
+4. 推理路径需要签名重放（`requires_signature_replay()` 为真）时，若只收到推理文本但
+   没有签名，立即失败，不能发送不可重放的工具 ID；其他推理路径的无签名推理只内联
+   展示，不进入 capsule（见第五节）；
 5. 推理块完整时生成 capsule，再发送首个 `tool_calls[].id`；
 6. 实际发送 capsule 后，后续参数 delta 不再重复原始 Bedrock ID，避免客户端组装时
    覆盖 capsule；
@@ -114,6 +116,12 @@ HMAC 覆盖 capsule 前缀和 payload。客户端可以透明保存并回传 cap
    推理同时作为普通文本和 `reasoningContent` 重复发送；
 4. 在 `toolUse` 前插入原始推理块；
 5. 把 assistant `toolUse` 和 user `toolResult` 的 ID 都恢复为原始 `toolUseId`。
+
+第 4 步只对具备 `signed_reasoning_replay` 能力的目标模型执行，即 `config/models.toml`
+中的全部 Claude 和 Converse 上的 GPT-6。会话从 Claude 切到 GLM、DeepSeek 等其他
+Converse 模型后，这些模型会以 HTTP 400 拒绝带 `signature` 的 `reasoningText` 和
+`redactedContent`（2026-12-01 在 `zai.glm-5`、`deepseek.v3.2` 上实测）。此时网关照常执行
+第 1、2、3、5 步，只是不插入推理块；capsule 的 HMAC 校验和并行 capsule 一致性校验不变。
 
 网关不保存会话状态，不需要 Redis、数据库或粘性会话。
 
@@ -260,7 +268,81 @@ capsule，原始工具 ID 是合法结果；但它仍必须遵守只在 start ch
 
 不改变 capsule 格式、HMAC、密钥轮换、续轮重建、`/responses` 或非流式 Chat 行为。
 
-## 五、必须保留的代码变更
+## 五、事故 D：开源权重模型的无签名推理打断 Chat 工具调用
+
+### 5.1 现象
+
+开启 `CHAT_REASONING_CAPSULE_ENABLED=true`（生产配置）后，Converse 后端的
+`/chat/completions` 只要遇到模型在同一轮里既返回**无签名**推理块（Converse
+`reasoningContent.reasoningText` 只有 `text`、没有 `signature`），又返回工具调用，
+请求就会失败：
+
+- 非流式返回 HTTP 500：
+
+  ```text
+  reasoning block is missing replayable signed content for a brtc_v1 capsule
+  ```
+
+- 流式先输出 `<think>…` 推理文本，随后发送错误事件，既没有 `tool_calls`，也没有
+  `finish_reason`：
+
+  ```text
+  reasoning block was incomplete before the tool call id was emitted
+  ```
+
+2026-11-19 生产上的 Kimi K3.1 请求最先遇到这个问题。2026-12-01 用本地 v0.21.1 构建
+对真实 Bedrock 复现。受影响的模型：开启思考的 GLM（`zai.glm-*`）和 DeepSeek
+（`deepseek.v3*`），始终思考的 MiniMax M2.x 和 Kimi K2 Thinking，以及 Kimi K3.1。
+
+### 5.2 根因
+
+这些模型从不给推理签名，Bedrock 续轮时也不要求回传它们的推理，不带推理块的工具续轮
+可以直接通过。需要签名重放的是 Claude 扩展思考，这正是 `brtc_v1` capsule 的用途；
+GPT-6 在 Converse 上返回的是 `redactedContent`。
+
+请求侧早已按 `ReasoningPath::requires_signature_replay()` 区分模型：`provider.rs` 据此
+决定工具请求是否启用推理，以及强制 `tool_choice` 何时返回 400。第六节表格也写明
+DeepSeek 字符串推理不能被误伤。响应侧却只看 capsule encoder 是否开启：非流式 mapper
+把每个无签名推理块都记为无效，有工具调用时返回 500；流式状态机在工具块开始时把只有
+文本的推理块记为不完整，于是在发送工具 ID 前报错。第 2.4 节第 4 项的失败条件因此作用
+到了所有模型。
+
+### 5.3 修复方案
+
+`provider.rs` 为每个请求计算
+`signed_reasoning_required = caps.reasoning_path(resolved_model).requires_signature_replay()`，
+与请求侧用同一个判断，并把它传给非流式 `response::from_converse_output` 和流式
+`StreamState::with_capsule` / `stream::converse_stream_to_openai`。capsule encoder 开启时：
+
+| 推理块 | `signed_reasoning_required = true` | `signed_reasoning_required = false` |
+| --- | --- | --- |
+| 有签名的 `reasoningText`、`redactedContent` | 不变：进入 capsule，工具 ID 编码为 `brtc_v1`；出现在 `toolUse` 之后时报 interleaved 错误 | 同左，不变 |
+| 无签名的 `reasoningText` | 不变：有工具调用时失败，两条错误信息原样保留 | 照旧内联为 `<think>…</think>`，流式输出相同的 delta；不进入 capsule，不使请求失败，出现在工具调用之后也不报错 |
+
+同一响应中没有签名或 redacted 推理块时，工具 ID 保持 Bedrock 原始 ID。encoder 关闭时
+行为不变。
+
+`signed_reasoning_required = false` 时，流式路径在工具调用之后收到推理文本 delta，
+无法预先知道该块会不会签名，所以先照常输出；随后若收到签名或 redacted delta，再报
+interleaved 错误。错误信息不变，只是比原来晚几个文本 delta 出现。
+
+### 5.4 修复边界
+
+- 不改 capsule 格式、HMAC、keyring、续轮重建（`translate.rs`）、`config/models.toml`、
+  `/responses`、mantle 透传和 Responses→Chat 适配器；
+- 需要签名重放的推理路径（`adaptive_thinking`、`budget_tokens`）保持原有的
+  fail-closed 行为；
+- 没有模型上下文的调用方（golden corpus 和单元测试夹具）传入 `true`，即原有行为。
+  golden corpus 不启用 capsule，该标志在那里不起作用。
+
+### 5.5 验证
+
+单元测试覆盖：无签名推理加单个工具、并行工具，以及工具调用之后的无签名推理，非流式
+和流式都成功，输出与 encoder 关闭时一致；`signed_reasoning_required = false` 时签名和
+redacted 推理仍生成 capsule，出现在工具调用之后仍报错；`true` 时两条错误信息原样保留；
+provider 按五种 reasoning path 推导该标志。修复后对真实 Bedrock 的复验不在本次提交中。
+
+## 六、必须保留的代码变更
 
 下表是本次最小实现边界。表中每项删除后都会破坏已验证的续轮闭环。
 
@@ -270,16 +352,16 @@ capsule，原始工具 ID 是合法结果；但它仍必须遵守只在 start ch
 | `src/bedrock/capsule.rs` | 三段式 capsule、HMAC、版本、keyring、64 KiB 固定上限 | 提供无外部状态的完整性校验、密钥轮换和恶意长 ID 的资源边界。64 KiB 是协议常量，不再暴露可调配置。 |
 | `src/config/settings.rs` | enable、active kid、keyring 三个配置项 | enable 用于安全灰度；active kid 与多 key keyring 用于多副本一致签名和滚动轮换。 |
 | `src/server/mod.rs` | 启动时解析一次 capsule runtime 并注入 Chat provider | 避免逐请求解析密钥；配置错误在启动阶段失败；所有 Chat 路径共享同一只读 keyring。 |
-| `src/config/capabilities.rs` | `requires_signature_replay()` | 只有会产生 Bedrock 签名的推理路径需要 capsule；DeepSeek 字符串推理不能被误伤，也不能在 Rust 中硬编码模型名。 |
-| `src/bedrock/provider.rs` | 功能开关、推理与工具组合判断、强制 `tool_choice` 边界、运行时对象传递 | 决定何时真正启用签名推理，并把同一运行时对象交给输入翻译、流式和非流式输出。 |
-| `src/bedrock/response.rs` | 非流式 reasoning + toolUse capsule | `/chat/completions` 同时支持 `stream:false`；只修流式会造成同一接口两种续轮语义。 |
-| `src/bedrock/stream.rs` | 推理 delta 累积、工具边界完成、先 capsule 后 ID、错误传播；工具 ID/名称只在 start chunk 发送一次 | 前半部分修复 WorkBuddy 首个报错；后半部分防止 OpenAI-compatible SDK 把每个 arguments delta 重复拼成无效工具名。 |
+| `src/config/capabilities.rs` | `requires_signature_replay()` | 只有会产生 Bedrock 签名的推理路径需要 capsule，请求侧和响应侧都按它区分模型（见第五节）；DeepSeek 字符串推理等不签名的推理不能被误伤，也不能在 Rust 中硬编码模型名。 |
+| `src/bedrock/provider.rs` | 功能开关、推理与工具组合判断、强制 `tool_choice` 边界、运行时对象传递、逐请求的 `signed_reasoning_required` | 决定何时真正启用签名推理，把同一运行时对象交给输入翻译、流式和非流式输出，并告诉两个输出 mapper 本次推理路径是否要求签名。 |
+| `src/bedrock/response.rs` | 非流式 reasoning + toolUse capsule；无签名推理只在要求签名的路径上判为失败 | `/chat/completions` 同时支持 `stream:false`；只修流式会造成同一接口两种续轮语义。 |
+| `src/bedrock/stream.rs` | 推理 delta 累积、工具边界完成、先 capsule 后 ID、错误传播；只有文本的推理块只在要求签名的路径上判为不完整；工具 ID/名称只在 start chunk 发送一次 | 推理累积和先 capsule 后 ID 修复 WorkBuddy 首个报错；签名要求的判断让不签名的推理路径照常发出工具调用（第五节）；工具 ID/名称只发一次，防止 OpenAI-compatible SDK 把每个 arguments delta 重复拼成无效工具名。 |
 | `src/bedrock/translate.rs` | capsule 解码、`<think>` 去重、reasoning/toolUse/toolResult 重建 | 没有该步骤，客户端回传的是 capsule 而不是原始 `toolUseId`，Bedrock 会拒绝续轮。 |
 | `config/models.toml` | Sonnet 5 adaptive reasoning、采样参数和缓存能力 | 没有专项条目时 `reasoning_effort` 会被 catch-all 静默忽略；模型卡声明 adaptive thinking 始终开启且 effort 可配置。 |
 | `src/bedrock/mod.rs` | 注册 capsule 模块 | Rust 模块接线所必需。 |
 | 对应 `*_tests.rs` | HMAC 篡改、错误 key、流顺序、非流式、并行工具、redacted reasoning、parts/null content、普通 ID 不变 | 覆盖 capsule 的安全边界和 Bedrock 合法返回形态，防止后续“精简”重新引入不可重放工具调用。 |
 | 其他测试文件中的 3 行 `AppSettings` 字段 | disabled/None 测试值 | `AppSettings` 是公开 struct literal；新增三个正式配置字段后，现有测试夹具必须补齐，属于机械编译改动，不改变对应模块行为。 |
-| `tests/golden/corpus.rs` | mapper 新参数及 `Result` 适配 | 输出 mapper 需要可选 runtime，流 mapper 需要把 capsule 失败传播为错误；golden 基线仍以 `None` 验证旧行为。 |
+| `tests/golden/corpus.rs` | mapper 新参数及 `Result` 适配 | 输出 mapper 需要可选 runtime 和签名要求标志，流 mapper 需要把 capsule 失败传播为错误；golden 基线仍以 `None`（标志传 `true`）验证旧行为。 |
 
 ### 为什么保留并行工具与 redacted reasoning
 
@@ -291,7 +373,7 @@ capsule，原始工具 ID 是合法结果；但它仍必须遵守只在 start ch
 
 删除任一处理都会让部分正常 Claude 工具续轮变成上游 400。
 
-## 六、本轮额外移除的旁路改动
+## 七、本轮额外移除的旁路改动
 
 重新审计后又移除了：
 
@@ -308,7 +390,7 @@ capsule，原始工具 ID 是合法结果；但它仍必须遵守只在 start ch
 生产复验已证明，普通工具参数 delta 的 `id/name` 抑制并非旁路改动，而是标准 SDK
 正确组装工具调用所必需的协议修复，因此在后续补丁中恢复，并增加无 capsule 的回归测试。
 
-## 七、为什么当前差异仍有两千余行
+## 八、为什么当前差异仍有两千余行
 
 按文件口径统计，增量大致分为：
 
@@ -322,9 +404,9 @@ capsule，原始工具 ID 是合法结果；但它仍必须遵守只在 start ch
 是因为该功能同时跨越安全边界和有序流协议：HMAC 校验、首个工具 ID 的发送时机以及
 Bedrock 续轮块顺序都无法由同一个正常路径测试代替。
 
-## 八、安全与部署约束
+## 九、安全与部署约束
 
-### 8.1 环境变量
+### 9.1 环境变量
 
 ```text
 CHAT_REASONING_CAPSULE_ENABLED=true
@@ -335,7 +417,7 @@ CHAT_REASONING_CAPSULE_KEYS=current:<base64url-no-pad-key>,previous:<base64url-n
 所有会生成或解析 capsule 的副本必须配置相同 keyring。轮换时先在全部副本加入新 key，
 再切换 active kid，最后在旧 capsule 生命周期结束后移除旧 key。
 
-### 8.2 灰度顺序
+### 9.2 灰度顺序
 
 滚动部署必须按以下顺序：
 
@@ -345,7 +427,7 @@ CHAT_REASONING_CAPSULE_KEYS=current:<base64url-no-pad-key>,previous:<base64url-n
 
 否则旧副本可能收到新副本生成的 `brtc_v1` ID 并返回 400。
 
-### 8.3 完整 capsule 重放
+### 9.3 完整 capsule 重放
 
 HMAC 防止修改，不能阻止把一份合法 capsule 原样放回后续请求。对于无状态 Chat 工具
 循环，客户端逐轮回传历史本身就是正常行为，因此不能简单加入一次性 nonce，否则会与
@@ -357,7 +439,7 @@ HMAC 防止修改，不能阻止把一份合法 capsule 原样放回后续请求
 - 网关不会因为 capsule 接受任意新内容；
 - Bedrock 仍负责校验推理签名以及消息顺序。
 
-## 九、验证记录
+## 十、验证记录
 
 收敛前的清理版本已完成以下真实闭环验证；本轮没有改变 capsule 格式、签名算法、
 推理块累积或续轮重建语义：
@@ -392,7 +474,7 @@ cargo test --all-features
 git diff --check
 ```
 
-### 9.1 部署环境复验（未发版）
+### 10.1 部署环境复验（未发版）
 
 修复构建曾临时部署到一套 ECS 环境中复验，未创建 Git tag、GitHub Release 或正式版本镜像：
 
@@ -402,7 +484,7 @@ git diff --check
 - 本轮 Bedrock 未返回签名 reasoning block，因此首轮使用普通 `tooluse_*` ID。
   这正好覆盖此前会重复发送 `id/name` 的无 capsule 路径。
 
-## 十、不属于本次提交的内容
+## 十一、不属于本次提交的内容
 
 - `/tmp` 下的原始 TCP 调试代理；
 - 抓取到的 WorkBuddy 请求体和响应体；

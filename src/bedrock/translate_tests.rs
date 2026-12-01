@@ -1339,6 +1339,185 @@ async fn plain_ids_only_are_identical_with_or_without_capsule_runtime() {
     assert_eq!(with_runtime.messages, baseline.messages);
 }
 
+#[test]
+fn signed_reasoning_blocks_are_signed_text_and_redacted_content() {
+    for block in [
+        json!({ "reasoningText": { "text": "t", "signature": "s" } }),
+        json!({ "reasoningText": { "text": "", "signature": "s" } }),
+        json!({ "redactedContent": "b3BhcXVl" }),
+    ] {
+        assert!(is_signed_reasoning_block(&block), "{block}");
+    }
+    for block in [
+        json!({ "reasoningText": { "text": "t" } }),
+        json!({ "text": "t" }),
+    ] {
+        assert!(!is_signed_reasoning_block(&block), "{block}");
+    }
+}
+
+/// The capsule history of a Claude tool turn: `<think>` rendering, one
+/// capsule tool call, and its tool result.
+fn claude_capsule_turn(capsule: &str, think: &str) -> Vec<Message> {
+    vec![
+        user_text("weather?"),
+        Message::Assistant {
+            name: None,
+            content: Some(ContentInput::Text(format!("{think}rest"))),
+            tool_calls: Some(vec![tool_call(capsule, "get_weather")]),
+        },
+        Message::Tool {
+            content: ToolContentInput::Text("72F sunny".to_string()),
+            tool_call_id: capsule.to_string(),
+        },
+    ]
+}
+
+/// A conversation that moves from Claude to a model without
+/// `signed_reasoning_replay`: the capsule still restores the Bedrock
+/// `toolUseId` on both sides and the matching `<think>` prefix is still
+/// stripped, but the signed or redacted blocks are not replayed (Converse
+/// answers 400 to them on GLM and DeepSeek).
+#[tokio::test]
+async fn capsule_reasoning_is_not_replayed_to_a_model_without_signed_reasoning_replay() {
+    let runtime = capsule_runtime();
+    let signed = signed_reasoning("private reasoning", "provider-signature");
+    let redacted = vec![json!({"redactedContent": "opaque-redacted-block"})];
+    let cases = [
+        (
+            capsule_id(&runtime, "tool-123", &signed),
+            "<think>private reasoning</think>",
+        ),
+        (capsule_id(&runtime, "tool-123", &redacted), ""),
+    ];
+    let expected = json!([
+        { "role": "user", "content": [{ "text": "weather?" }] },
+        { "role": "assistant", "content": [
+            { "text": "rest" },
+            { "toolUse": {
+                "toolUseId": "tool-123", "name": "get_weather", "input": { "city": "SF" }
+            }}
+        ]},
+        { "role": "user", "content": [{ "toolResult": {
+            "toolUseId": "tool-123", "content": [{ "text": "72F sunny" }]
+        }}]}
+    ]);
+
+    for model in ["zai.glm-5", "deepseek.v3.2"] {
+        for (capsule, think) in &cases {
+            let req = base_request(model, claude_capsule_turn(capsule, think));
+            let args = to_converse_args(
+                &req,
+                &caps(),
+                &resolver(false),
+                &capsule_extras(runtime.clone()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{model}: {e:?}"));
+            assert_eq!(args.messages, expected, "{model} think={think:?}");
+        }
+    }
+}
+
+/// A model with `signed_reasoning_replay` keeps today's capsule replay.
+#[tokio::test]
+async fn capsule_reasoning_replays_to_a_model_with_signed_reasoning_replay() {
+    let runtime = capsule_runtime();
+    let blocks = signed_reasoning("private reasoning", "provider-signature");
+    let capsule = capsule_id(&runtime, "tool-123", &blocks);
+    for model in [
+        "global.anthropic.claude-sonnet-5-5",
+        "anthropic.claude-3-sonnet-v1:0",
+        "global.openai.gpt-6.1-sol",
+    ] {
+        let req = base_request(
+            model,
+            claude_capsule_turn(&capsule, "<think>private reasoning</think>"),
+        );
+        let args = to_converse_args(
+            &req,
+            &caps(),
+            &resolver(false),
+            &capsule_extras(runtime.clone()),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{model}: {e:?}"));
+        assert_eq!(
+            args.messages[1]["content"],
+            json!([
+                { "reasoningContent": blocks[0].clone() },
+                { "text": "rest" },
+                { "toolUse": {
+                    "toolUseId": "tool-123", "name": "get_weather", "input": { "city": "SF" }
+                }}
+            ]),
+            "{model}"
+        );
+        assert_eq!(
+            args.messages[2]["content"][0]["toolResult"]["toolUseId"], "tool-123",
+            "{model}"
+        );
+    }
+}
+
+/// The capsule checks do not depend on the target model: a capsule that
+/// fails authentication, and parallel capsules with different reasoning,
+/// are still a 400 on a model that would not get the blocks.
+#[tokio::test]
+async fn capsule_integrity_checks_hold_for_a_model_without_signed_reasoning_replay() {
+    let runtime = capsule_runtime();
+    let first = capsule_id(
+        &runtime,
+        "tool-first",
+        &signed_reasoning("first reasoning", "first-signature"),
+    );
+    let second = capsule_id(
+        &runtime,
+        "tool-second",
+        &signed_reasoning("second reasoning", "second-signature"),
+    );
+    let divergent = base_request(
+        "zai.glm-5",
+        vec![Message::Assistant {
+            name: None,
+            content: Some(ContentInput::Text("rest".to_string())),
+            tool_calls: Some(vec![tool_call(&first, "one"), tool_call(&second, "two")]),
+        }],
+    );
+    // Signed with another key under the gateway's kid.
+    let forger = CapsuleKeyring::new(
+        HashMap::from([("current".to_string(), b"not-the-gateway-key".to_vec())]),
+        Some("current".to_string()),
+    );
+    let forged_id = encode_capsule(
+        "tool-forged",
+        &signed_reasoning("forged reasoning", "forged-signature"),
+        &forger,
+    )
+    .expect("capsule encodes");
+    let forged = base_request("zai.glm-5", claude_capsule_turn(&forged_id, ""));
+
+    for (req, expected) in [
+        (
+            divergent,
+            "parallel reasoning capsules carry different reasoning blocks",
+        ),
+        (forged, "reasoning capsule authentication failed"),
+    ] {
+        match to_converse_args(
+            &req,
+            &caps(),
+            &resolver(false),
+            &capsule_extras(runtime.clone()),
+        )
+        .await
+        {
+            Err(AppError::BadRequest(message)) => assert_eq!(message, expected),
+            other => panic!("{expected}: expected BadRequest, got {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn tool_message_becomes_user_tool_result() {
     let req = base_request(

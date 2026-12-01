@@ -14,8 +14,9 @@
 //! capabilities, region routing, and embedding body codec.
 //!
 //! DE-HARDCODING CONTRACT: no model IDs, AWS SDK types, or model-specific logic
-//! appear here. `Capability`, `BudgetRatios`, `RouteOverride`, and
-//! `ReasoningPath` are re-exported from `crate::config` rather than redefined.
+//! appear here. `Capability`, `BudgetRatios`, `RouteOverride`,
+//! `ReasoningPath`, and `ReasoningEffortMap` are re-exported from
+//! `crate::config` rather than redefined.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -29,7 +30,9 @@ use crate::openai::schema::{
     ChatRequest, ChatResponse, ChatStreamResponse, EmbeddingsRequest, EmbeddingsResponse,
 };
 
-pub use crate::config::{BudgetRatios, Capability, ReasoningPath, RouteOverride};
+pub use crate::config::{
+    BudgetRatios, Capability, ReasoningEffortMap, ReasoningPath, RouteOverride,
+};
 
 /// Which upstream backend serves a model's Responses-API requests.
 ///
@@ -205,6 +208,39 @@ impl WebSearchHeader {
     }
 }
 
+/// What the gateway does with web search for one `/responses` request that
+/// sent the `X-Weniq-Web-Search` header, reported back in the response header
+/// of the same name so the client can tell "the model chose not to search"
+/// from "this gateway cannot search for this model".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebSearchStatus {
+    /// The request declares the gateway's web search and its calls can run.
+    On,
+    /// The request sent `off`: no search runs.
+    Off,
+    /// The request sent `on`, but this gateway cannot run web search for this
+    /// model (no backend, or the model lacks the `web_search` capability). The
+    /// request is served without it.
+    Unavailable,
+    /// The request sent `on` and search could run, but the request continues a
+    /// tool loop whose thinking predates the tool; it is served without search
+    /// and search starts with the next user message.
+    Deferred,
+}
+
+impl WebSearchStatus {
+    /// The header value: `on`, `off`, `unavailable` or `deferred`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Unavailable => "unavailable",
+            Self::Deferred => "deferred",
+        }
+    }
+}
+
 /// A provider-agnostic, normalized Responses-API request.
 ///
 /// The Responses-API analogue of [`NormalizedChatRequest`]: the original
@@ -287,6 +323,17 @@ pub trait ResponsesProvider: Send + Sync {
         let _ = req;
         Ok(None)
     }
+
+    /// The web search status to report for `req` in the
+    /// `X-Weniq-Web-Search` response header, or `None` to send no such header.
+    ///
+    /// Only a provider that runs the gateway's own web search answers `Some`,
+    /// and only when the request sent the header. The default (`None`) keeps
+    /// every other provider's responses unchanged.
+    fn web_search_status(&self, req: &NormalizedResponsesRequest) -> Option<WebSearchStatus> {
+        let _ = req;
+        None
+    }
 }
 
 /// An embeddings provider.
@@ -350,6 +397,12 @@ pub trait ModelCapabilities: Send + Sync {
     /// The reasoning/extended-thinking strategy for this model.
     fn reasoning_path(&self, model: &str) -> ReasoningPath;
 
+    /// The string this model takes for each reasoning effort, if configured
+    /// (`params.reasoning_effort_map`). `None` sends every effort verbatim.
+    fn reasoning_effort_map(&self, _model: &str) -> Option<ReasoningEffortMap> {
+        None
+    }
+
     /// Which upstream backend serves this model's Responses-API requests.
     /// Defaults to [`ResponsesBackend::Converse`] for every model that does not
     /// declare `params.responses_backend = "mantle"` in config.
@@ -364,6 +417,13 @@ pub trait ModelCapabilities: Send + Sync {
     /// region gate (the model is served everywhere); a non-empty list is the
     /// set of regions in which the model is available.
     fn model_regions(&self, model: &str) -> Option<Vec<String>>;
+
+    /// Literal strings this model leaves at the end of a text block, cut off
+    /// by the Converse render paths (`params.trailing_text_artifacts`). Empty
+    /// for every model that declares none, which renders unchanged.
+    fn trailing_text_artifacts(&self, _model: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Per-model region routing.

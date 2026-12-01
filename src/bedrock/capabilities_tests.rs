@@ -815,6 +815,34 @@ fn gpt_6_aliases_target_global_profiles_and_resolve_converse_capabilities() {
 }
 
 #[test]
+fn signed_reasoning_replay_reaches_claude_and_gpt_6_only() {
+    // Live 2026-12-01 (Converse, `zai.glm-5` and `deepseek.v3.2`): a replayed
+    // `reasoningText.signature` or `redactedContent` is a 400 there. Claude and
+    // GPT-6 on Converse return those blocks and get them back.
+    let c = caps();
+    for model in [
+        "global.anthropic.claude-sonnet-5-5",
+        "us.anthropic.claude-opus-4-6-v1",
+        // An unlisted Claude id gets it from the family catch-all.
+        "anthropic.claude-3-haiku-20240307-v1:0",
+        "global.openai.gpt-6.1-sol",
+        "global.openai.gpt-6-astra",
+        "gpt-6.1-sol",
+    ] {
+        assert!(c.has(model, Capability::SignedReasoningReplay), "{model}");
+    }
+    for model in [
+        "zai.glm-5",
+        "deepseek.v3.2",
+        "qwen.qwen3-32b-v1:0",
+        "us.amazon.nova-pro-v1:0",
+        "moonshotai.kimi-k2.5",
+    ] {
+        assert!(!c.has(model, Capability::SignedReasoningReplay), "{model}");
+    }
+}
+
+#[test]
 fn alias_target_never_consults_the_profile_map() {
     let c = ConfigModelCapabilities::with_profiles(
         ModelCapabilityConfig::default(),
@@ -847,4 +875,139 @@ fn replace_profiles_swaps_the_map_for_every_clone() {
         c.resolve_foundation("global.vendor.new"),
         "global.vendor.new"
     );
+}
+
+/// The effort map GLM and DeepSeek resolve to: thinking is a switch that only
+/// `"high"` turns on (live 2026-12-01).
+const STRING_SWITCH_EFFORTS: [(&str, &str); 7] = [
+    ("none", "none"),
+    ("minimal", "none"),
+    ("low", "high"),
+    ("medium", "high"),
+    ("high", "high"),
+    ("xhigh", "high"),
+    ("max", "high"),
+];
+
+#[test]
+fn glm_and_deepseek_resolve_the_string_path_and_effort_map() {
+    let c = caps();
+    for id in [
+        "zai.glm-5",
+        "us.zai.glm-5",
+        "zai.glm-4.7",
+        "zai.glm-4.7-flash",
+        "deepseek.v3.2",
+        "deepseek.v3-v1:0",
+        FULL_DEEPSEEK_V3,
+    ] {
+        assert_eq!(c.reasoning_path(id), ReasoningPath::DeepseekString, "{id}");
+        let map = c
+            .reasoning_effort_map(id)
+            .unwrap_or_else(|| panic!("{id} must resolve an effort map"));
+        for (effort, wire) in STRING_SWITCH_EFFORTS {
+            assert_eq!(map.get(effort), Some(wire), "{id} {effort}");
+        }
+    }
+}
+
+#[test]
+fn glm_5_3_resolves_no_reasoning_and_no_effort_map() {
+    // Its own entry precedes `zai.glm`, which would otherwise match it.
+    let c = caps();
+    for id in ["global.zai.glm-5.3", "us.zai.glm-5.3", "zai.glm-5.3"] {
+        assert_eq!(c.reasoning_path(id), ReasoningPath::None, "{id}");
+        assert!(c.reasoning_effort_map(id).is_none(), "{id}");
+    }
+}
+
+#[test]
+fn no_reasoning_with_tools_reaches_deepseek_v3_1_only() {
+    let c = caps();
+    assert!(c.has(FULL_DEEPSEEK_V3, Capability::NoReasoningWithTools));
+    assert!(c.has("deepseek.v3-v1:0", Capability::NoReasoningWithTools));
+    for id in [
+        "deepseek.v3.2",
+        "us.deepseek.v3.2",
+        "zai.glm-5",
+        FULL_OPUS_5,
+    ] {
+        assert!(!c.has(id, Capability::NoReasoningWithTools), "{id}");
+    }
+}
+
+#[test]
+fn models_without_a_configured_map_resolve_none() {
+    let c = caps();
+    for id in [
+        "some.unknown.model-v1:0",
+        FULL_OPUS_4_8,
+        FULL_SONNET_4_5,
+        "global.openai.gpt-6.1-sol",
+    ] {
+        assert!(c.reasoning_effort_map(id).is_none(), "{id}");
+    }
+}
+
+/// DeepSeek V3.2's native tool-call marker (U+FF5C FULLWIDTH VERTICAL LINE).
+const DSML_MARKER: &str = "<\u{ff5c}DSML\u{ff5c}function_calls";
+
+#[test]
+fn trailing_text_artifacts_come_from_the_first_matching_entry() {
+    let c = caps();
+    // Every DeepSeek V3 id takes the `deepseek.v3` entry's params, V3.1 too:
+    // its own entry only adds a flag.
+    for id in [
+        "deepseek.v3.2",
+        "us.deepseek.v3.2",
+        "deepseek.v3-v1:0",
+        FULL_DEEPSEEK_V3,
+    ] {
+        assert_eq!(
+            c.trailing_text_artifacts(id),
+            vec![DSML_MARKER.to_string()],
+            "{id}"
+        );
+    }
+    for id in [
+        FULL_OPUS_5,
+        FULL_SONNET_4_5,
+        FULL_NOVA,
+        "zai.glm-5",
+        "global.openai.gpt-6.1-sol",
+        "some.unknown.model-v1:0",
+    ] {
+        assert!(c.trailing_text_artifacts(id).is_empty(), "{id}");
+    }
+}
+
+/// Web search runs for the open-weight models checked live on 2026-12-01 and
+/// for every id that resolves to their entries, and stays off MiniMax and on
+/// Claude Sonnet 5.
+#[test]
+fn web_search_capability_covers_the_verified_open_weight_models() {
+    let caps = ConfigModelCapabilities::new(
+        crate::config::ModelCapabilityConfig::load("config/models.toml")
+            .expect("config/models.toml loads"),
+    );
+    for id in [
+        "zai.glm-5",
+        "zai.glm-4.7",
+        "zai.glm-4.7-flash",
+        "global.moonshotai.kimi-k3",
+        "us.moonshotai.kimi-k3.1",
+        "deepseek.v3.2",
+        "deepseek.v3-v1:0",
+        "global.anthropic.claude-sonnet-5-5",
+    ] {
+        assert!(caps.has(id, Capability::WebSearch), "{id}");
+    }
+    for id in [
+        "minimax.minimax-m2.5",
+        "global.anthropic.claude-sonnet-5",
+        "qwen.qwen3-32b-v1:0",
+        "moonshotai.kimi-k2.5",
+    ] {
+        assert!(!caps.has(id, Capability::WebSearch), "{id}");
+    }
 }

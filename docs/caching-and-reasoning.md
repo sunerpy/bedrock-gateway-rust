@@ -264,9 +264,19 @@ high / xhigh / max -> budget = effective_max - 1
 | ------------------- | -------------------------------------------------------------- | ----------------------------------------------------------------------------- |
 | `budget_tokens`     | claude-sonnet-4-x                                              | `reasoning_config = {type: "enabled", budget_tokens: N}`                      |
 | `adaptive_thinking` | claude-opus-4-6/4-7/4-8/5/5-5、claude-sonnet-5/5-5、claude-haiku-5-5、claude-fable-5/5-1 | `thinking = {type: "adaptive", display: "summarized"} + output_config.effort` |
-| `deepseek_string`   | deepseek.v3                                                    | `reasoning_config = "low"/"medium"/"high"`                                    |
+| `deepseek_string`   | deepseek.v3（V3.1、V3.2）、zai.glm（GLM-5、4.7、4.7-Flash）    | `reasoning_config = "<字符串>"`（经 `reasoning_effort_map` 改写，见下文）     |
 | `openai_effort`     | openai.gpt-6.1-sol / gpt-6.1-terra / gpt-6-sol / gpt-6-luna / gpt-6-astra      | `reasoning = {effort: "<effort>"}`（原样透传，模型不支持的值由上游 400）      |
-| `none`              | 无推理能力模型                                                 | 无（reasoning_effort 被忽略）                                                 |
+| `none`              | 无推理能力模型；zai.glm-5.3（保持模型默认推理）                | 无（reasoning_effort 被忽略）                                                 |
+
+**`reasoning_effort_map`：把 effort 改写成模型接受的字符串。** `[model.params]` 里的内联表，键是 OpenAI effort 名（`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`），值是发给 Bedrock 的字符串。它作用于所有发送 effort 字符串的路径：`adaptive_thinking` 的 `output_config.effort`、`deepseek_string` 的 `reasoning_config`、`openai_effort` 的 `reasoning.effort`。表里没写的级别原样发送；`budget_tokens` 发送的是数字，不读这张表；未知的键会让整个文件解析失败。和其他参数一样，它只取第一个命中的条目。没有配置这张表的模型，发送内容与以前完全相同。
+
+**DeepSeek 与 GLM 的推理开关（2026-12-01，us-east-2 Converse 实测）：**
+
+- `zai.glm-5`、`zai.glm-4.7`、`zai.glm-4.7-flash`、`deepseek.v3.2`、`deepseek.v3-v1:0`（V3.1）都通过 `additionalModelRequestFields.reasoning_config` 接收一个裸字符串。默认不推理，只有 `"high"` 会开启推理；`"none"`、`"low"`、`"medium"` 都不推理；`"minimal"` 和 `"xhigh"` 返回 400（"Input should be 'none', 'low', 'medium' or 'high'"），`"max"` 返回 400（"'reasoning_effort' value 'max' is not supported by this model"）。GLM 还会以 400 拒绝对象形式 `{type, budget_tokens}`。
+- 因此 `deepseek.v3` 和 `zai.glm` 两个条目都配置 `reasoning_effort_map = { none = "none", minimal = "none", low = "high", medium = "high", high = "high", xhigh = "high", max = "high" }`：客户端要推理时一律发 `"high"`，`none` 和 `minimal` 发 `"none"`。以前客户端的 `medium` 会被原样发出，实际等于关闭推理，`xhigh`、`max`、`minimal` 则直接 400。
+- DeepSeek V3.1 开启推理后不调用工具：带工具的请求它直接作答（2 次中 2 次）。V3.2 推理时会调用工具。因此 V3.1 有一个单独的 `match = "deepseek.v3-v1"` 条目，位于 `deepseek.v3` 之后，只加 `no_reasoning_with_tools` 标志，参数仍来自先命中的 `deepseek.v3`。带这个标志的模型，在请求提供了模型可调用的工具时不发送任何推理字段：Chat Completions 上是 `tools` 非空且 `tool_choice` 不是 `"none"`；Responses 上是至少有一个工具真正声明给了 Bedrock（被丢弃的 hosted 工具不算），且 `tool_choice` 不是 `none`。网关为此记一条 `debug` 日志，字段只有 `request_id` 和 `model`。只在历史里有工具调用、本轮没有声明工具的请求，以及不带工具的请求，照常推理。
+- DeepSeek V3.2 调用工具时，会在 `toolUse` 块前面那个文本块的末尾留下一段自己的工具调用标记，例如 `"I'll search for that.\n\n<｜DSML｜function_calls"`，有时整块只有 `"\n\n<｜DSML｜function_calls"`（竖线是 U+FF5C FULLWIDTH VERTICAL LINE；直接调用 Converse 也一样，是上游行为）。Bedrock 能正确解析工具调用，只是文本里留着这段标记：客户端会显示它，后续轮次会把它回放给模型，网关执行的 web search 循环里每一步的开场白都带一个，最终回答里因此出现好几个。`deepseek.v3` 条目为此配置 `trailing_text_artifacts = ["<｜DSML｜function_calls"]`（TOML 中写成 `\uFF5C` 转义）：Chat 与 Responses 的流式和非流式渲染、两条 Responses 通道和 web search 循环，都会把文本块末尾的标记连同前后的空白去掉；整块只有标记的文本按没有文本处理，Chat 不输出这块的 `content`，Responses 不产生 message item。流式时只暂存还可能变成标记的尾部（末尾空白、标记的前缀），等下一个文本 delta 或文本块结束再决定丢弃还是发出。V3.1 不输出这个标记，它的参数同样来自 `deepseek.v3`，但规则只去掉文本块末尾的完整标记，对它的输出没有影响。完整规则见 `docs/openai-protocol-compatibility.md` 的 “Trailing text artifacts” 一节。
+- GLM-5.3（只有 `us.zai.glm-5.3` / `global.zai.glm-5.3` 两个 inference profile）按 AWS 模型卡始终推理，`reasoning_effort` 取 low..max，默认 max，拒绝 none 和 minimal。本账号调用它返回 403，effort 参数未经实测，所以它有自己的条目 `reasoning_path = "none"`：网关不发送推理字段，模型按默认强度推理。`zai.glm` 也是 `zai.glm-5.3` 的子串，这个条目必须写在 `zai.glm` 之前。
 
 > **Fable 5.1 审视补充（两项均确认无需改代码）：**
 >
@@ -508,7 +518,9 @@ Responses 接口日志格式对称（`responses completed` / `responses streamin
 | 功能                                     | 文件                                | 关键函数/位置                                                                            |
 | ---------------------------------------- | ----------------------------------- | ---------------------------------------------------------------------------------------- |
 | 缓存 floor gate（低于阈值不注入）        | `src/bedrock/cache.rs`              | `decorate_system_blocks`（约第 290 行 `cache_min_tokens` 判断）                          |
-| Reasoning budget 计算与下限钳制          | `src/bedrock/reasoning.rs`          | `build_reasoning_config`（`ReasoningPath::BudgetTokens` 分支，约第 198-204 行）          |
+| Reasoning budget 计算与下限钳制          | `src/bedrock/reasoning.rs`          | `build_reasoning_config`（`ReasoningPath::BudgetTokens` 分支，约第 200-238 行）          |
+| effort 字符串改写（`reasoning_effort_map`） | `src/bedrock/reasoning.rs`       | `wire_effort`；表结构 `ReasoningEffortMap`（`src/config/capabilities.rs`）              |
+| 带工具时不发推理字段（`no_reasoning_with_tools`） | `src/bedrock/provider.rs` / `src/bedrock/responses_provider.rs` | Chat：`BedrockChatProvider::assemble` 第 1 步；Responses：`assemble_parsed` |
 | min_budget_tokens 配置读取               | `src/config/capabilities.rs`        | `ModelParams::min_budget_tokens` 字段定义                                                |
 | Responses 接口 outbound model_id         | `src/bedrock/responses_provider.rs` | `send_converse` / `send_converse_stream`（使用原始 `req.request.model` 而非 `resolved`） |
 | tools 区 cachePoint 转 SDK 类型          | `src/bedrock/provider.rs`           | `build_sdk_tool_config`（cachePoint 分支，避免 "tool missing toolSpec" 错误）            |

@@ -43,7 +43,8 @@ The compatibility contract is:
 4. Silently omit server-hosted and unknown tools that Converse cannot execute;
    Codex may bundle them with real client tools, so rejecting the entire request
    would interrupt an otherwise valid agent turn. The one hosted tool the
-   gateway runs itself is web search for Claude, and only on a request that
+   gateway runs itself is web search, for models with the `web_search`
+   capability, and only on a request that
    declares it through the `X-Weniq-Web-Search` header or its own history (see
    "Responses web search (gateway-executed)" below); the body's hosted
    `web_search` tool is still omitted.
@@ -105,12 +106,53 @@ gateway therefore drops the other provider's reasoning on both paths:
 Only reasoning that the receiving provider cannot read is dropped; the messages
 and tool calls of the other model's turns are still replayed.
 
+The same rule applies between models on Converse. Only some of them take
+signed reasoning back. On `zai.glm-5` and `deepseek.v3.2` (live, 2026-12-01)
+an assistant turn with an unsigned `reasoningContent.reasoningText` is
+accepted, but a `reasoningText` with a `signature` is rejected with HTTP 400:
+
+```
+This model doesn't support the reasoningContent.reasoningText.signature field.
+```
+
+`redactedContent` is rejected the same way. A conversation that used Claude
+with thinking and then moved to such a model would fail on every later
+request. The `signed_reasoning_replay` capability in `config/models.toml`
+names the models that take these blocks: every Claude id (through the
+`anthropic.claude` catch-all) and the GPT-6 family on Converse. For any other
+model the gateway drops them:
+
+- Responses, on Converse and the tool-search lane: the blocks of a gateway
+  envelope that carry a signature or `redactedContent` are dropped, and an
+  item left with none adds no turn, as if it were absent. Web search carriers
+  still replay their `toolUse` and `toolResult` blocks, and their marks still
+  declare the tool.
+- Chat Completions: a `brtc_v1.` capsule is still authenticated and still
+  restores the Bedrock `toolUseId`, and the matching `<think>` prefix is still
+  stripped, but the capsule's reasoning blocks are not added to the assistant
+  turn.
+
+A model with the capability gets the same request bytes as before.
+
 Chat Completions has no standard field that can carry a Bedrock reasoning
 signature through an arbitrary OpenAI client. Consequently, the gateway must
 not claim that extended-thinking tool continuation is supported on Chat. It
 must either avoid enabling extended thinking for a tool request or reject the
 unsupported combination explicitly. Ordinary Chat tool calling remains
 supported.
+
+Reasoning that Bedrock returns without a signature needs no replay. The
+open-weight models (GLM, DeepSeek, MiniMax, Kimi) never sign their reasoning,
+and Bedrock accepts their tool continuations without it. When a model's
+`reasoning_path` does not require signature replay (`deepseek_string`,
+`openai_effort`, or none), Chat renders unsigned reasoning inline as `<think>`
+and never fails the request over it, whether or not the `brtc_v1` capsule
+encoder (`CHAT_REASONING_CAPSULE_ENABLED`) is on. The tool call ids stay the
+raw Bedrock ids unless the same answer also carries signed or redacted
+reasoning, which still goes into the capsule. On a path that requires the replay
+(`adaptive_thinking`, `budget_tokens`), unsigned reasoning next to a tool call
+still fails the request when the encoder is on, because that tool call could
+not be continued. See `docs/chat-reasoning-tool-replay-incident.md`.
 
 ### Chat streaming could lose the terminal finish reason
 
@@ -188,6 +230,45 @@ The contract is:
 - Provider errors end with `response.failed`.
 - The stream has no Chat-style `[DONE]` sentinel.
 
+### Trailing text artifacts
+
+Some models leave a fragment of their native tool-call markup at the end of
+the text block that precedes a `toolUse` block. DeepSeek V3.2 on Converse
+writes `"I'll search for that.\n\n<｜DSML｜function_calls"`, sometimes only
+`"\n\n<｜DSML｜function_calls"` (the bars are U+FF5C FULLWIDTH VERTICAL LINE;
+live 2026-12-01, also in a direct Converse call). Bedrock parses the tool call;
+only the text keeps the marker, which clients show and replay. The strings are
+model knowledge in `config/models.toml` (`params.trailing_text_artifacts`, set
+on `deepseek.v3`), and every Converse render path applies one rule from
+`src/bedrock/text_artifacts.rs`: Chat and Responses, streamed and not, on both
+Responses lanes and in the web search loop.
+
+- A text block that ends with an artifact, optionally followed by whitespace,
+  loses the artifact, the whitespace after it and the whitespace directly
+  before it. An artifact elsewhere in the block stays.
+- A block that held nothing but an artifact is no text: Chat sends no
+  `content` for it (an earlier text block's text stays), and Responses opens
+  no message item or `output_text` part for it.
+- A stream cannot know that a delta starts an artifact, so it holds back only
+  the tail that could still become one: trailing whitespace, a suffix that is
+  the start of an artifact, or a whole artifact followed by whitespace, each
+  with the whitespace before it. The next text delta of the block releases
+  what it disambiguates. The block ends at its `contentBlockStop`, a block
+  start (the `toolUse` block), a delta of another block, `messageStop`,
+  `metadata` or the end of the stream, whichever comes first; there a held
+  whole artifact is dropped and anything else is sent. Chat sends it as its
+  own content chunk before the chunk of the event that ended the block;
+  Responses streams it as an `output_text.delta` before that event's items.
+- Held-back text opens neither the Responses message item nor its part.
+  `response.output_text.done`, `response.content_part.done`,
+  `response.output_item.done` and `response.completed` carry exactly the
+  concatenated deltas, so the streamed text equals the non-stream text.
+- The web search loop cuts every step's message, streamed or not, so its
+  continuations and the client's replay carry the cut text.
+- The mantle passthrough lanes never reach the rule. A model without the list
+  renders byte for byte as before: no text is held back and every event maps
+  to the same chunk or events.
+
 ### Responses tool search (client-executed)
 
 `{"type":"tool_search","execution":"client"}` and the `tool_search_call` /
@@ -230,7 +311,7 @@ strips prompt caching and retries: its cache points are gateway-generated.
 
 ### Responses web search (gateway-executed)
 
-The gateway can run web search for Claude on `/responses` itself, with Amazon
+The gateway can run web search on `/responses` itself, with Amazon
 Bedrock AgentCore Web Search (`WEB_SEARCH_BACKEND=agentcore`). OpenAI's hosted
 `web_search` tool in the body plays no part: a request opts in with the request
 header `X-Weniq-Web-Search: on` (`off` opts out; any other value is a 400). A
@@ -239,7 +320,8 @@ Mantle-backed models ignore the header.
 
 **Declaration and execution.** A request *declares* the synthetic tool when the
 header is `on`, a backend is configured and the model has the `web_search`
-capability (`config/models.toml`: Claude Sonnet 5.5 and Opus 5.5), or when its
+capability (`config/models.toml`: Claude Sonnet 5.5 and Opus 5.5, GLM, Kimi
+K3 and K3.1, DeepSeek V3.1 and V3.2), or when its
 history carries the gateway's web search marks. It *executes* searches only in
 the first case. A marked history keeps the tool declared with the header `off`
 or absent (calls answer `disabled_for_this_message`) and with the backend off or
@@ -253,6 +335,19 @@ current answer holds gateway thinking does not declare the tool even when it
 could run it: the first declaration would drop that thinking, the thinking of
 the loop's last assistant message included. Search then starts with the next
 user message. Every other request takes the single-call path unchanged.
+
+**Status header.** A request that sends `X-Weniq-Web-Search` gets a response
+header of the same name saying what the gateway did with it: `on` (the request
+declares the tool and its searches can run), `off` (the request sent `off`),
+`unavailable` (the request sent `on`, but no backend is configured or the model
+lacks the `web_search` capability, so the request is served without search) or
+`deferred` (search could run, but the request continues a tool loop whose
+thinking predates the tool; search starts with the next user message). The
+value comes from the same plan the request then follows
+(`ResponsesProvider::web_search_status`), so it is known before an SSE stream
+starts and JSON and SSE responses carry it alike. A request without the header
+gets no status header, mantle-backed models never send one, and error
+responses carry none.
 
 **The synthetic tool.** `web_search` with a frozen description and the schema
 `{"query": string}`, appended after every client tool (the tool-search lane's
@@ -370,7 +465,7 @@ Tests must cover both non-streaming and streaming variants where applicable:
 | Area | Required cases |
 | --- | --- |
 | Chat tools | auto, none, required, specific tool, parallel tool deltas |
-| Chat reasoning | terminal finish reason with reasoning text and signature deltas |
+| Chat reasoning | terminal finish reason with reasoning text and signature deltas; with the capsule encoder on, unsigned reasoning with one or parallel tool calls keeps the calls and their raw ids on a path that does not require signature replay and fails on one that does |
 | Chat limits | `max_completion_tokens`, legacy `max_tokens`, omitted limit |
 | Responses functions | argument delta/done, output-item done, tool result continuation |
 | Responses custom tools | free-form input, output type, continuation output |
@@ -378,10 +473,13 @@ Tests must cover both non-streaming and streaming variants where applicable:
 | Responses unsupported tools | every hosted/unknown family is omitted while supported sibling tools remain |
 | Responses reasoning | encrypted envelope round trip, malformed-envelope rejection, and provider signature replay |
 | Responses reasoning from another provider | Converse and tool-search lanes skip reasoning without the gateway envelope (OpenAI ciphertext or none) and still reject a malformed envelope; mantle drops gateway-envelope reasoning from `input`, forwards a body without any byte-stable, and leaves a string `input` alone |
+| Responses reasoning, Claude → GLM/DeepSeek | for a model without `signed_reasoning_replay`, signed and redacted envelope blocks are dropped on the Converse and tool-search lanes and the turns translate as if the items were absent; web search carriers still replay and their marks still declare the tool; Claude and GPT-6 keep today's replay |
+| Chat reasoning, Claude → GLM/DeepSeek | for a model without `signed_reasoning_replay`, a `brtc_v1.` capsule still restores the `toolUseId` on both sides and strips the `<think>` prefix but adds no `reasoningContent`; a failed HMAC and divergent parallel capsules are still a 400; Claude keeps today's replay |
 | Responses terminal state | completed, max-token incomplete, content-filter incomplete, failed |
 | Responses state | `store`, `previous_response_id`, and unresolved item references remain non-fatal and stateless |
 | Responses replayed hosted calls | `web_search_call` and `image_generation_call` input items add nothing on the Converse and tool-search lanes; the turns around them keep their order, merging, and reasoning boundaries |
 | Responses tool search | the zuno golden requests map to the expected Messages bodies; `tool_search_call` done-only stream; loaded-tool `function_call` with namespace; refusal and max-token stops leave the call incomplete |
+| Trailing text artifacts | DeepSeek's marker is cut on Chat and Responses, streamed and not, split at every boundary over two and three deltas; a text block of only the marker leaves no Chat `content` and no Responses message item while the tool call stays intact; held text opens no message item and every done event and `response.completed` equal the deltas; a false start and a marker in the middle of a block stay in order; the web search loop's answer and continuations carry no marker; a model without the list is unchanged |
 | Responses web search | requests that do not declare it keep the single-call bytes; the declaration rules (header, backend, capability, sticky marks, first declaration); the frozen tool's position and the reserved name; search-only, parallel and mixed steps on both lanes, streamed and not; the loop's continuation equals the replay's rebuild (tools, system, message prefix); carrier and marker codecs; refused, failed and invalid calls; the per-answer count across continuations; the step limit, the output budget, `max_tokens`, a content-filter stop and an empty answer after a search end `completed` with the gateway message; the step limit without a search names the gate; a tool loop with unmarked thinking does not declare the tool; the continuation turn of an input that ends on an assistant item stays in every step; gateway searches without a carrier count toward the answer; stream event order and unique ids; `invalid_prompt` for a later binding error; mantle drops the gateway's items |
 | Mantle | byte-exact passthrough and mid-stream truncation behavior |
 | AI SDK fixtures | current `@ai-sdk/openai-compatible` Chat and `@ai-sdk/openai` Responses shapes |

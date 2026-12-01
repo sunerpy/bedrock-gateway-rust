@@ -124,10 +124,12 @@ fn web_search_capability_parses() {
 }
 
 #[test]
-fn web_search_flag_is_on_the_claude_5_5_entries_only() {
+fn web_search_flag_is_on_the_verified_entries_only() {
     // Flags are a union over every matching entry, and `claude-sonnet-5` is a
     // substring of `claude-sonnet-5-5`: a flag on a 5 entry would reach 5 and
     // 5.5 alike. Carrying it on the 5.5 entries keeps it off Sonnet/Opus 5.
+    // The open-weight entries carry it after the live check of 2026-12-01;
+    // MiniMax M2.x does not (it searched until the per-answer limit).
     let cfg = load_project_config();
     let mut flagged: Vec<&str> = cfg
         .models
@@ -136,7 +138,16 @@ fn web_search_flag_is_on_the_claude_5_5_entries_only() {
         .map(|e| e.match_pattern.as_str())
         .collect();
     flagged.sort_unstable();
-    assert_eq!(flagged, vec!["claude-opus-5-5", "claude-sonnet-5-5"]);
+    assert_eq!(
+        flagged,
+        vec![
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "deepseek.v3",
+            "moonshotai.kimi-k3",
+            "zai.glm",
+        ]
+    );
 }
 
 #[test]
@@ -574,13 +585,48 @@ fn claude_5_5_entries_are_declared_before_their_5_parents() {
 }
 
 #[test]
-fn claude_catch_all_grants_no_capability_flags() {
+fn claude_catch_all_grants_only_signed_reasoning_replay() {
     // Flags are a union over every matching entry, so anything on the
-    // catch-all would reach every Claude id, including ones AWS rejects it for.
+    // catch-all reaches every Claude id, including ones AWS rejects a flag
+    // for. The one flag it carries must hold for all of them.
     let cfg = load_project_config();
     let entry = cfg.entry_for_match("anthropic.claude").unwrap();
-    assert!(entry.capabilities.is_empty());
+    assert_eq!(entry.capabilities, vec![Capability::SignedReasoningReplay]);
     assert_eq!(entry.params.cache_min_tokens, Some(4096));
+}
+
+#[test]
+fn signed_reasoning_replay_is_on_the_claude_catch_all_and_the_gpt_6_family_entry() {
+    let cfg = load_project_config();
+    let flagged: Vec<&str> = cfg
+        .models
+        .iter()
+        .filter(|e| e.has_capability(Capability::SignedReasoningReplay))
+        .map(|e| e.match_pattern.as_str())
+        .collect();
+    assert_eq!(flagged, vec!["anthropic.claude", "openai.gpt-6"]);
+
+    // The family entry has no params and follows every specific GPT-6 entry:
+    // params come from the FIRST substring match, so those keep theirs.
+    let family = cfg.entry_for_match("openai.gpt-6").unwrap();
+    assert_eq!(family.capabilities, vec![Capability::SignedReasoningReplay]);
+    assert_eq!(family.params, ModelParams::default());
+    let family_at = cfg
+        .models
+        .iter()
+        .position(|e| e.match_pattern == "openai.gpt-6")
+        .unwrap();
+    let specific: Vec<(usize, &str)> = cfg
+        .models
+        .iter()
+        .enumerate()
+        .filter(|(at, e)| *at != family_at && e.match_pattern.starts_with("openai.gpt-6"))
+        .map(|(at, e)| (at, e.match_pattern.as_str()))
+        .collect();
+    assert_eq!(specific.len(), 5, "{specific:?}");
+    for (at, pattern) in specific {
+        assert!(at < family_at, "{pattern} must precede openai.gpt-6");
+    }
 }
 
 #[test]
@@ -721,4 +767,137 @@ fn claude_fable_5_2_and_gpt_6_1_terra_entries() {
         .aliases
         .iter()
         .any(|a| a.from == "gpt-6.1-terra" && a.to == "global.openai.gpt-6.1-terra"));
+}
+
+#[test]
+fn reasoning_effort_map_parses_from_an_inline_table() {
+    let cfg = ModelCapabilityConfig::from_toml_str(
+        "[[model]]\nmatch = \"x.y\"\ncapabilities = [\"no_reasoning_with_tools\"]\n[model.params]\nreasoning_path = \"deepseek_string\"\nreasoning_effort_map = { medium = \"high\", minimal = \"none\" }\n",
+    )
+    .expect("config must parse");
+    let entry = cfg.entry_for_match("x.y").unwrap();
+    assert!(entry.has_capability(Capability::NoReasoningWithTools));
+    let map = entry
+        .params
+        .reasoning_effort_map
+        .as_ref()
+        .expect("reasoning_effort_map parsed");
+    assert_eq!(map.get("medium"), Some("high"));
+    assert_eq!(map.get("minimal"), Some("none"));
+    // A level the table leaves out has no mapping (it is sent verbatim).
+    assert_eq!(map.get("high"), None);
+    assert_eq!(map.get("not-an-effort"), None);
+}
+
+#[test]
+fn reasoning_effort_map_rejects_an_unknown_effort_name() {
+    let parsed = ModelCapabilityConfig::from_toml_str(
+        "[[model]]\nmatch = \"x.y\"\n[model.params]\nreasoning_effort_map = { mediun = \"high\" }\n",
+    );
+    assert!(
+        parsed.is_err(),
+        "a misspelled effort name must fail the parse"
+    );
+}
+
+/// Live 2026-12-01 (us-east-2 Converse) on GLM-5 / 4.7 / 4.7-Flash and
+/// DeepSeek V3.1 / V3.2: only `reasoning_config: "high"` turns thinking on,
+/// `none` / `low` / `medium` leave it off, and `minimal` / `xhigh` / `max` are
+/// 400s, so every effort that asks for reasoning is sent as `high`.
+#[test]
+fn deepseek_and_glm_entries_send_high_for_every_reasoning_effort() {
+    let cfg = load_project_config();
+    let pos = |m: &str| {
+        cfg.models
+            .iter()
+            .position(|e| e.match_pattern == m)
+            .unwrap_or_else(|| panic!("{m} entry must exist"))
+    };
+    // First substring match supplies params: V3.1 takes `deepseek.v3`'s and
+    // only adds a flag; GLM-5.3 must not take `zai.glm`'s.
+    assert!(pos("deepseek.v3") < pos("deepseek.v3-v1"));
+    assert!(pos("zai.glm-5.3") < pos("zai.glm"));
+
+    let high = || Some("high".to_string());
+    let expected = ReasoningEffortMap {
+        none: Some("none".to_string()),
+        minimal: Some("none".to_string()),
+        low: high(),
+        medium: high(),
+        high: high(),
+        xhigh: high(),
+        max: high(),
+    };
+    for m in ["deepseek.v3", "zai.glm"] {
+        let entry = cfg.entry_for_match(m).unwrap();
+        assert_eq!(
+            entry.params.reasoning_path,
+            Some(ReasoningPath::DeepseekString),
+            "{m}"
+        );
+        assert_eq!(
+            entry.params.reasoning_effort_map.as_ref(),
+            Some(&expected),
+            "{m}"
+        );
+    }
+
+    let v3_1 = cfg.entry_for_match("deepseek.v3-v1").unwrap();
+    assert_eq!(v3_1.capabilities, vec![Capability::NoReasoningWithTools]);
+    assert_eq!(v3_1.params, ModelParams::default());
+
+    let glm_5_3 = cfg.entry_for_match("zai.glm-5.3").unwrap();
+    assert_eq!(glm_5_3.params.reasoning_path, Some(ReasoningPath::None));
+    assert!(glm_5_3.params.reasoning_effort_map.is_none());
+}
+
+#[test]
+fn no_reasoning_with_tools_is_on_deepseek_v3_1_only() {
+    let cfg = load_project_config();
+    let flagged: Vec<&str> = cfg
+        .models
+        .iter()
+        .filter(|e| e.has_capability(Capability::NoReasoningWithTools))
+        .map(|e| e.match_pattern.as_str())
+        .collect();
+    assert_eq!(flagged, vec!["deepseek.v3-v1"]);
+}
+
+/// DeepSeek V3.2's native tool-call marker; U+FF5C is the FULLWIDTH VERTICAL
+/// LINE the model writes, not an ASCII `|`.
+const DSML_MARKER: &str = "<\u{ff5c}DSML\u{ff5c}function_calls";
+
+#[test]
+fn trailing_text_artifacts_parse_as_a_list_of_strings() {
+    let cfg = ModelCapabilityConfig::from_toml_str(
+        "[[model]]\nmatch = \"x.y\"\n[model.params]\ntrailing_text_artifacts = [\"<a>\", \"<b c>\"]\n",
+    )
+    .expect("config must parse");
+    let entry = cfg.entry_for_match("x.y").unwrap();
+    assert_eq!(
+        entry.params.trailing_text_artifacts,
+        Some(vec!["<a>".to_string(), "<b c>".to_string()])
+    );
+    let bare = ModelCapabilityConfig::from_toml_str("[[model]]\nmatch = \"x.y\"\n")
+        .expect("config must parse");
+    assert!(bare.models[0].params.trailing_text_artifacts.is_none());
+}
+
+/// Live 2026-12-01 (us-east-2, also a direct Converse call): DeepSeek V3.2
+/// ends the text block before a toolUse block with this marker.
+#[test]
+fn deepseek_v3_entry_lists_its_tool_call_marker_and_nothing_else_does() {
+    let cfg = load_project_config();
+    let entry = cfg.entry_for_match("deepseek.v3").unwrap();
+    assert_eq!(
+        entry.params.trailing_text_artifacts,
+        Some(vec![DSML_MARKER.to_string()])
+    );
+    let declared: Vec<&str> = cfg
+        .models
+        .iter()
+        .filter(|e| e.params.trailing_text_artifacts.is_some())
+        .map(|e| e.match_pattern.as_str())
+        .collect();
+    assert_eq!(declared, vec!["deepseek.v3"]);
 }

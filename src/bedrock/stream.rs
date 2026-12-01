@@ -70,6 +70,7 @@ use serde_json::{json, Value};
 
 use crate::bedrock::capsule::{encode_capsule, reasoning_block_is_valid, CapsuleRuntime};
 use crate::bedrock::response::convert_finish_reason;
+use crate::bedrock::text_artifacts::TrailingArtifacts;
 use crate::bedrock::tokens::{compute_token_usage, estimate_reasoning_tokens};
 use crate::domain::ChatStream;
 use crate::error::{from_bedrock_sdk_error, AppError};
@@ -108,7 +109,8 @@ struct ReasoningBlockAccum {
 /// - `reasoning_tokens`         (bedrock.py:668)
 ///
 /// Construct one per stream, then feed every Bedrock event through
-/// [`StreamState::map_event`] in order.
+/// [`StreamState::map_event`] in order ([`StreamState::map_event_chunks`]
+/// and [`StreamState::finish`] for a model with trailing text artifacts).
 #[derive(Default)]
 pub struct StreamState {
     /// Whether an unclosed `<think>` tag is currently open.
@@ -120,10 +122,16 @@ pub struct StreamState {
     /// Accumulated reasoning tokens (estimated, cl100k_base) for the usage chunk.
     reasoning_tokens: u32,
     capsule: Option<Arc<CapsuleRuntime>>,
+    /// Whether the request's reasoning path produces Bedrock signatures that a
+    /// tool continuation must replay. Read only while `capsule` is set.
+    signed_reasoning_required: bool,
     reasoning_by_block: HashMap<i32, ReasoningBlockAccum>,
     reasoning_blocks: BTreeMap<i32, Value>,
     incomplete_reasoning: bool,
     tool_use_seen: bool,
+    /// Holds back the tail of a text block that may be one of the model's
+    /// trailing text artifacts; inert without artifacts.
+    text_artifacts: TrailingArtifacts,
 }
 
 impl StreamState {
@@ -133,12 +141,80 @@ impl StreamState {
         Self::default()
     }
 
+    /// Create a state machine that seals reasoning into `brtc_v1` tool call
+    /// ids when `capsule`'s encoder is on. `signed_reasoning_required` is
+    /// `true` when the request's reasoning path must replay Bedrock
+    /// signatures; when it is `false`, unsigned reasoning is only rendered
+    /// inline (see [`crate::bedrock::response::from_converse_output`]).
     #[must_use]
-    pub fn with_capsule(capsule: Option<Arc<CapsuleRuntime>>) -> Self {
+    pub fn with_capsule(
+        capsule: Option<Arc<CapsuleRuntime>>,
+        signed_reasoning_required: bool,
+    ) -> Self {
         Self {
             capsule: capsule.filter(|runtime| runtime.encoder_enabled),
+            signed_reasoning_required,
             ..Self::default()
         }
+    }
+
+    /// Cut `artifacts` (the model's `params.trailing_text_artifacts`) from the
+    /// end of every text block ([`crate::bedrock::text_artifacts`]). A text
+    /// delta then emits only what can no longer be cut, and the rest waits
+    /// for the end of its block, so drive the stream with
+    /// [`Self::map_event_chunks`] and [`Self::finish`]. Without artifacts the
+    /// stream is unchanged.
+    #[must_use]
+    pub fn with_text_artifacts(mut self, artifacts: &[String]) -> Self {
+        self.text_artifacts = TrailingArtifacts::new(artifacts);
+        self
+    }
+
+    /// The chunks one event produces, in order: when `event` ends a text block
+    /// whose tail is held back, the released tail comes first in its own
+    /// chunk (nothing when the tail was an artifact), then the chunk of
+    /// [`Self::map_event`]. Without trailing text artifacts this is exactly
+    /// `map_event`, which alone never releases a held tail.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::map_event`].
+    pub fn map_event_chunks(
+        &mut self,
+        event: &ConverseStreamOutput,
+        model: &str,
+        message_id: &str,
+        include_usage: bool,
+        request_id: &str,
+        start: Instant,
+    ) -> Result<Vec<ChatStreamResponse>, AppError> {
+        let mut chunks = Vec::new();
+        if self.text_artifacts.ended_by(event) {
+            chunks.extend(self.finish(model, message_id));
+        }
+        chunks.extend(self.map_event(
+            event,
+            model,
+            message_id,
+            include_usage,
+            request_id,
+            start,
+        )?);
+        Ok(chunks)
+    }
+
+    /// The end of a text block, or of the stream: the held-back tail as a
+    /// content chunk, or `None` when nothing is held or the tail was an
+    /// artifact.
+    pub fn finish(&mut self, model: &str, message_id: &str) -> Option<ChatStreamResponse> {
+        let text = self.text_artifacts.finish();
+        (!text.is_empty()).then(|| {
+            let delta = ChatResponseMessage {
+                content: Some(text),
+                ..Default::default()
+            };
+            Self::message_chunk(model, message_id, delta, None)
+        })
     }
 
     /// Map Bedrock block index → contiguous OpenAI tool-call index.
@@ -375,10 +451,19 @@ impl StreamState {
         let chunk = match delta {
             // Regular text — close <think> if open (bedrock.py:1453-1460).
             ContentBlockDelta::Text(text) => {
-                let mut content = text.clone();
+                let filtered = self.text_artifacts.is_active();
+                let mut content = if filtered {
+                    self.text_artifacts.push(block_index, text)
+                } else {
+                    text.clone()
+                };
                 if self.think_emitted {
                     content = format!("</think>{content}");
                     self.think_emitted = false;
+                }
+                // A delta that only grows a held-back tail emits nothing.
+                if filtered && content.is_empty() {
+                    return Ok(None);
                 }
                 let msg = ChatResponseMessage {
                     content: Some(content),
@@ -390,7 +475,13 @@ impl StreamState {
             // Reasoning content (bedrock.py:1461-1475).
             ContentBlockDelta::ReasoningContent(rc) => {
                 if self.capsule.is_some() {
-                    if self.tool_use_seen {
+                    // A text delta cannot tell yet whether its block will be
+                    // signed. On a path that never signs, unsigned reasoning
+                    // after a tool call only renders inline, so there only a
+                    // non-text delta (a signature or redacted content) fails.
+                    let must_replay = self.signed_reasoning_required
+                        || !matches!(rc, ReasoningContentBlockDelta::Text(_));
+                    if self.tool_use_seen && must_replay {
                         return Err(AppError::Internal(
                             "interleaved reasoning after tool use is not representable in a brtc_v1 capsule"
                                 .to_string(),
@@ -502,9 +593,11 @@ impl StreamState {
         } else {
             None
         };
+        // Unsigned reasoning of a path that never signs needs no replay: it
+        // was already rendered inline and stays out of the capsule.
         if let Some(block) = block.filter(reasoning_block_is_valid) {
             self.reasoning_blocks.insert(block_index, block);
-        } else if content_seen {
+        } else if content_seen && self.signed_reasoning_required {
             self.incomplete_reasoning = true;
         }
     }
@@ -567,6 +660,17 @@ fn now_unix_secs() -> i64 {
 /// ## No timeout
 ///
 /// No timeout wraps the loop — applying one would sever the SSE connection.
+///
+/// ## Trailing text artifacts
+///
+/// `text_artifacts` (the model's `params.trailing_text_artifacts`) are cut
+/// from the end of every text block: events go through
+/// [`StreamState::map_event_chunks`], and [`StreamState::finish`] flushes a
+/// tail still held when the receiver is exhausted.
+// Each argument is a distinct per-request input forwarded verbatim to the
+// state machine or the chunks; the one caller fills them from the request, so
+// grouping them into a struct would only add indirection.
+#[allow(clippy::too_many_arguments)]
 pub fn converse_stream_to_openai(
     output: ConverseStreamOutputOp,
     model: String,
@@ -575,14 +679,17 @@ pub fn converse_stream_to_openai(
     request_id: Arc<str>,
     start: Instant,
     capsule: Option<Arc<CapsuleRuntime>>,
+    signed_reasoning_required: bool,
+    text_artifacts: Vec<String>,
 ) -> ChatStream {
     let s = stream! {
         let mut receiver = output.stream;
-        let mut state = StreamState::with_capsule(capsule);
+        let mut state = StreamState::with_capsule(capsule, signed_reasoning_required)
+            .with_text_artifacts(&text_artifacts);
         loop {
             match receiver.recv().await {
                 Ok(Some(event)) => {
-                    match state.map_event(
+                    match state.map_event_chunks(
                         &event,
                         &model,
                         &message_id,
@@ -590,15 +697,23 @@ pub fn converse_stream_to_openai(
                         &request_id,
                         start,
                     ) {
-                        Ok(Some(chunk)) => yield Ok(chunk),
-                        Ok(None) => {}
+                        Ok(chunks) => {
+                            for chunk in chunks {
+                                yield Ok(chunk);
+                            }
+                        }
                         Err(error) => {
                             yield Err(error);
                             break;
                         }
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    if let Some(chunk) = state.finish(&model, &message_id) {
+                        yield Ok(chunk);
+                    }
+                    break;
+                }
                 Err(err) => {
                     yield Err(from_bedrock_sdk_error(&err.into_service_error()));
                     break;

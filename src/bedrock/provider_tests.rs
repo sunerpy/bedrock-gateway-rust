@@ -381,6 +381,185 @@ async fn chat_assemble_rejects_forced_tool_choice_with_extended_thinking() {
     }
 }
 
+#[tokio::test]
+async fn signed_reasoning_requirement_follows_the_reasoning_path() {
+    // Only paths that produce Bedrock signatures make the response mappers
+    // fail on unsigned reasoning next to a tool call.
+    for (reasoning_path, required) in [
+        (ReasoningPath::AdaptiveThinking, true),
+        (ReasoningPath::BudgetTokens, true),
+        (ReasoningPath::DeepseekString, false),
+        (ReasoningPath::OpenaiEffort, false),
+        (ReasoningPath::None, false),
+    ] {
+        let provider = test_provider_with_reasoning_path(reasoning_path).await;
+        let req = normalized_chat_request(base_chat_request(
+            vec![assistant_tool_call("get_weather"), tool_result_message()],
+            Some(vec![function_tool("get_weather", "Real weather tool")]),
+        ));
+
+        assert_eq!(
+            provider.signed_reasoning_required(&req),
+            required,
+            "{reasoning_path:?}"
+        );
+    }
+}
+
+// ----- reasoning effort from config/models.toml ---------------------------
+
+/// A provider resolving capabilities from the shipped `config/models.toml`.
+async fn project_config_provider() -> BedrockChatProvider {
+    let settings = Arc::new(test_settings());
+    let capsule = Arc::new(resolve_capsule_runtime(&settings).expect("capsule runtime resolves"));
+    let sdk_config = build_aws_config(&settings).await;
+    let config = crate::config::ModelCapabilityConfig::load("config/models.toml")
+        .expect("config/models.toml loads");
+    BedrockChatProvider::new(
+        BedrockClients::new(&sdk_config),
+        Arc::new(crate::bedrock::capabilities::ConfigModelCapabilities::new(
+            config,
+        )),
+        Arc::new(RegionRoutingConfig::default()),
+        Arc::new(ReqwestImageResolver::new(|_| false)),
+        settings,
+        Arc::new(CacheSupportRegistry::new()),
+        capsule,
+    )
+}
+
+/// A one-turn request to `model` asking for `effort`, declaring the weather
+/// tool when `with_tool` is set.
+fn effort_request(model: &str, effort: ReasoningEffort, with_tool: bool) -> NormalizedChatRequest {
+    let mut request = base_chat_request(
+        vec![OpenAiMessage::User {
+            name: None,
+            content: crate::openai::schema::ContentInput::Text("weather?".to_string()),
+        }],
+        with_tool.then(|| vec![function_tool("get_weather", "Real weather tool")]),
+    );
+    request.model = model.to_string();
+    request.reasoning_effort = Some(effort);
+    normalized_chat_request(request)
+}
+
+async fn assembled_reasoning(
+    provider: &BedrockChatProvider,
+    req: &NormalizedChatRequest,
+) -> Option<Value> {
+    let (args, _) = provider.assemble(req, false).await.expect("assemble");
+    args.additional_model_request_fields
+}
+
+#[tokio::test]
+async fn chat_assemble_sends_high_for_deepseek_v3_2_medium_with_tools() {
+    // Live 2026-12-01: DeepSeek thinks only on "high", and V3.2 calls tools
+    // while thinking, so its tool requests keep reasoning.
+    let provider = project_config_provider().await;
+    let req = effort_request("deepseek.v3.2", ReasoningEffort::Medium, true);
+
+    assert_eq!(
+        assembled_reasoning(&provider, &req).await,
+        Some(json!({ "reasoning_config": "high" }))
+    );
+}
+
+#[tokio::test]
+async fn chat_assemble_withholds_deepseek_v3_1_reasoning_when_a_tool_is_callable() {
+    // Live 2026-12-01: V3.1 with thinking on answers without calling any tool.
+    let provider = project_config_provider().await;
+    for model in ["deepseek.v3-v1:0", "us.deepseek.v3-v1:0"] {
+        let req = effort_request(model, ReasoningEffort::High, true);
+        let (args, _) = provider.assemble(&req, false).await.expect("assemble");
+
+        assert!(args.additional_model_request_fields.is_none(), "{model}");
+        assert!(
+            args.tool_config.is_some(),
+            "{model}: the tool is still declared"
+        );
+    }
+}
+
+#[tokio::test]
+async fn chat_assemble_keeps_deepseek_v3_1_reasoning_without_a_callable_tool() {
+    let provider = project_config_provider().await;
+    let expected = Some(json!({ "reasoning_config": "high" }));
+
+    let no_tools = effort_request("deepseek.v3-v1:0", ReasoningEffort::Medium, false);
+    assert_eq!(assembled_reasoning(&provider, &no_tools).await, expected);
+
+    let mut choice_none = effort_request("deepseek.v3-v1:0", ReasoningEffort::Medium, true);
+    choice_none.request.tool_choice = OpenAiToolChoice::String("none".to_string());
+    assert_eq!(assembled_reasoning(&provider, &choice_none).await, expected);
+
+    // A continuation that declares no tools: the history's tool calls are
+    // replayed, but the model is offered nothing to call.
+    let mut continuation = effort_request("deepseek.v3-v1:0", ReasoningEffort::High, false);
+    continuation
+        .request
+        .messages
+        .extend([assistant_tool_call("get_weather"), tool_result_message()]);
+    assert_eq!(
+        assembled_reasoning(&provider, &continuation).await,
+        expected
+    );
+}
+
+#[tokio::test]
+async fn chat_assemble_maps_glm_effort_to_its_thinking_switch() {
+    // Live 2026-12-01: GLM takes DeepSeek's bare string and thinks only on
+    // "high"; "minimal", "xhigh" and "max" are 400s upstream.
+    let provider = project_config_provider().await;
+    for (model, effort, wire) in [
+        ("zai.glm-5", ReasoningEffort::Xhigh, "high"),
+        ("us.zai.glm-5", ReasoningEffort::Medium, "high"),
+        ("zai.glm-4.7", ReasoningEffort::Low, "high"),
+        ("zai.glm-4.7-flash", ReasoningEffort::Max, "high"),
+        ("zai.glm-5", ReasoningEffort::None, "none"),
+        ("zai.glm-5", ReasoningEffort::Minimal, "none"),
+    ] {
+        let req = effort_request(model, effort, true);
+        assert_eq!(
+            assembled_reasoning(&provider, &req).await,
+            Some(json!({ "reasoning_config": wire })),
+            "{model} {effort:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn chat_assemble_sends_no_reasoning_to_glm_5_3() {
+    // GLM-5.3 always thinks (AWS model card); its effort knob is unverified,
+    // so the gateway leaves the model at its default.
+    let provider = project_config_provider().await;
+    for model in ["global.zai.glm-5.3", "us.zai.glm-5.3"] {
+        let req = effort_request(model, ReasoningEffort::High, false);
+        assert!(
+            assembled_reasoning(&provider, &req).await.is_none(),
+            "{model}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn text_artifacts_follow_the_resolved_model() {
+    // Both Chat mappers get the artifacts of the request's resolved model.
+    let provider = project_config_provider().await;
+    let deepseek = effort_request("deepseek.v3.2", ReasoningEffort::Medium, true);
+    assert_eq!(
+        provider.text_artifacts(&deepseek),
+        vec!["<\u{ff5c}DSML\u{ff5c}function_calls".to_string()]
+    );
+    let claude = effort_request(
+        "global.anthropic.claude-sonnet-5-5",
+        ReasoningEffort::Medium,
+        true,
+    );
+    assert!(provider.text_artifacts(&claude).is_empty());
+    // A capabilities source that does not implement the method has none.
+    assert!(test_provider().await.text_artifacts(&deepseek).is_empty());
+}
+
 // ----- json_to_document / document_to_json round trips -------------------
 
 #[test]
@@ -781,7 +960,7 @@ fn converse_output_to_json_text_and_usage() {
     assert_eq!(value["usage"]["totalTokens"], 10);
 
     // And feeding it through the pure mapper yields a clean ChatResponse.
-    let resp = response::from_converse_output(&value, "m", "chatcmpl-x", None).expect("map");
+    let resp = response::from_converse_output(&value, "m", "chatcmpl-x", None, true).expect("map");
     assert_eq!(resp.choices[0].message.content.as_deref(), Some("Hi there"));
     assert_eq!(resp.usage.prompt_tokens, 8);
 }
@@ -823,7 +1002,7 @@ fn converse_output_to_json_tool_use() {
     assert_eq!(tool_use["name"], "get_weather");
     assert_eq!(tool_use["input"], json!({ "city": "Paris" }));
 
-    let resp = response::from_converse_output(&value, "m", "id", None).expect("map");
+    let resp = response::from_converse_output(&value, "m", "id", None, true).expect("map");
     assert_eq!(resp.choices[0].finish_reason.as_deref(), Some("tool_calls"));
     let calls = resp.choices[0].message.tool_calls.as_ref().expect("calls");
     assert_eq!(calls[0].id.as_deref(), Some("call_1"));

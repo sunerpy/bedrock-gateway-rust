@@ -2149,3 +2149,301 @@ fn message_close_emits_annotations_when_citations_given() {
         .iter()
         .all(|e| e["type"] != "response.output_text.annotation.added"));
 }
+
+// -- trailing text artifacts (DeepSeek V3.2's tool-call marker) ------------
+
+/// DeepSeek V3.2's tool-call marker (U+FF5C FULLWIDTH VERTICAL LINE).
+const DSML_MARKER: &str = "<\u{ff5c}DSML\u{ff5c}function_calls";
+
+fn dsml() -> Vec<String> {
+    vec![DSML_MARKER.to_string()]
+}
+
+/// A DeepSeek tool-call turn: optional reasoning on block 0, `text` deltas on
+/// block 1 (closed by its `contentBlockStop` when `stop_text`), a
+/// `web_search` call on block 2, `messageStop(tool_use)` and usage.
+fn deepseek_tool_turn(
+    reasoning: Option<&str>,
+    text: &[&str],
+    stop_text: bool,
+) -> Vec<ConverseStreamOutput> {
+    let mut events = vec![ev_message_start()];
+    if let Some(reasoning) = reasoning {
+        events.push(ev_reasoning_text(reasoning, 0));
+        events.push(ev_block_stop(0));
+    }
+    events.extend(text.iter().map(|delta| ev_text(delta, 1)));
+    if stop_text {
+        events.push(ev_block_stop(1));
+    }
+    events.push(ev_tool_start(2, "tooluse_1", "web_search"));
+    events.push(ev_tool_input(2, r#"{"query":"rust"}"#));
+    events.push(ev_block_stop(2));
+    events.push(ev_message_stop(StopReason::ToolUse));
+    events.push(ev_metadata(10, 5, 15));
+    events
+}
+
+fn deepseek_events(events: &[ConverseStreamOutput]) -> Vec<Value> {
+    match run_events(state().with_text_artifacts(&dsml()), events) {
+        Value::Array(events) => events,
+        _ => unreachable!(),
+    }
+}
+
+/// The concatenated `output_text.delta`s.
+fn streamed_text(events: &[Value]) -> String {
+    events
+        .iter()
+        .filter(|e| e["type"] == "response.output_text.delta")
+        .map(|e| e["delta"].as_str().unwrap())
+        .collect()
+}
+
+fn count_type(events: &[Value], kind: &str) -> usize {
+    events.iter().filter(|e| e["type"] == kind).count()
+}
+
+/// Every place the finished message text appears: `output_text.done`,
+/// `content_part.done`, the message `output_item.done` and the message items
+/// of `response.completed`.
+fn finished_texts(events: &[Value]) -> Vec<String> {
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let mut out = Vec::new();
+    for e in events {
+        match e["type"].as_str().unwrap() {
+            "response.output_text.done" => out.push(text(&e["text"])),
+            "response.content_part.done" => out.push(text(&e["part"]["text"])),
+            "response.output_item.done" if e["item"]["type"] == "message" => {
+                out.push(text(&e["item"]["content"][0]["text"]));
+            }
+            "response.completed" => {
+                for item in e["response"]["output"].as_array().unwrap() {
+                    if item["type"] == "message" {
+                        out.push(text(&item["content"][0]["text"]));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn completed_types(events: &[Value]) -> Vec<String> {
+    let completed = events
+        .iter()
+        .find(|e| e["type"] == "response.completed")
+        .expect("response.completed");
+    completed["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["type"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn assert_search_call_done(events: &[Value]) {
+    let done = events
+        .iter()
+        .find(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "function_call")
+        .expect("function_call done");
+    assert_eq!(done["item"]["call_id"], "tooluse_1");
+    assert_eq!(done["item"]["name"], "web_search");
+    assert_eq!(done["item"]["arguments"], r#"{"query":"rust"}"#);
+    assert!(!serde_json::to_string(events).unwrap().contains("DSML"));
+}
+
+#[test]
+fn deepseek_marker_is_cut_from_the_streamed_message() {
+    let splits: [&[&str]; 3] = [
+        &["I'll search for that.\n\n<\u{ff5c}DSML\u{ff5c}function_calls"],
+        &[
+            "I'll search for that.",
+            "\n\n",
+            "<\u{ff5c}DSML\u{ff5c}",
+            "function_calls",
+        ],
+        &[
+            "I'll search for that.\n\n<",
+            "\u{ff5c}DSML\u{ff5c}func",
+            "tion_calls\n",
+        ],
+    ];
+    for text in splits {
+        for stop_text in [true, false] {
+            let events = deepseek_events(&deepseek_tool_turn(None, text, stop_text));
+            let label = format!("{text:?} stop_text={stop_text}");
+            assert_eq!(streamed_text(&events), "I'll search for that.", "{label}");
+            // Every done event and the completed response carry exactly the
+            // streamed deltas.
+            assert_eq!(
+                finished_texts(&events),
+                vec!["I'll search for that."; 4],
+                "{label}"
+            );
+            assert_eq!(completed_types(&events), vec!["message", "function_call"]);
+            assert_search_call_done(&events);
+        }
+    }
+}
+
+#[test]
+fn deepseek_marker_only_text_opens_no_message_item() {
+    for stop_text in [true, false] {
+        for reasoning in [None, Some("Need a search.")] {
+            let text = ["\n\n", "<\u{ff5c}DSML", "\u{ff5c}function_calls"];
+            let events = deepseek_events(&deepseek_tool_turn(reasoning, &text, stop_text));
+            let label = format!("{reasoning:?} stop_text={stop_text}");
+            assert_eq!(streamed_text(&events), "", "{label}");
+            assert_eq!(
+                count_type(&events, "response.content_part.added"),
+                0,
+                "{label}"
+            );
+            assert!(
+                events.iter().all(|e| e["item"]["type"] != "message"),
+                "{label}: no message item"
+            );
+            assert!(finished_texts(&events).is_empty(), "{label}");
+            let expected = match reasoning {
+                Some(_) => vec!["reasoning", "function_call"],
+                None => vec!["function_call"],
+            };
+            assert_eq!(completed_types(&events), expected, "{label}");
+            assert_search_call_done(&events);
+        }
+    }
+}
+
+#[test]
+fn held_text_opens_the_message_item_only_once_released() {
+    let mut st = state().with_text_artifacts(&dsml());
+    let mut events = Vec::new();
+    for event in [ev_message_start(), ev_text("\n\n", 0)] {
+        events.extend(st.map_event(&event));
+    }
+    let events: Vec<Value> = events
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect();
+    assert!(events.iter().all(|e| e["item"]["type"] != "message"));
+    assert_eq!(count_type(&events, "response.output_text.delta"), 0);
+    // The next text releases it: the item opens and the delta carries it.
+    let released: Vec<Value> = st
+        .map_event(&ev_text("Next.", 0))
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect();
+    assert_eq!(count_type(&released, "response.output_item.added"), 1);
+    assert_eq!(streamed_text(&released), "\n\nNext.");
+    let _ = st.finish();
+
+    // Whitespace that precedes no marker is streamed before the tool call,
+    // whether the text block's stop or the tool start ends the block.
+    for stop_text in [true, false] {
+        let events = deepseek_events(&deepseek_tool_turn(
+            None,
+            &["Searching.", "\n\n"],
+            stop_text,
+        ));
+        assert_eq!(streamed_text(&events), "Searching.\n\n");
+        assert_eq!(finished_texts(&events), vec!["Searching.\n\n"; 4]);
+        let last_delta = events
+            .iter()
+            .rposition(|e| e["type"] == "response.output_text.delta")
+            .unwrap();
+        let tool_added = events
+            .iter()
+            .position(|e| {
+                e["type"] == "response.output_item.added" && e["item"]["type"] == "function_call"
+            })
+            .unwrap();
+        assert!(last_delta < tool_added);
+    }
+
+    // A stream that ends without messageStop flushes the held tail.
+    let events = deepseek_events(&[ev_message_start(), ev_text("Bye <\u{ff5c}DS", 0)]);
+    assert_eq!(streamed_text(&events), "Bye <\u{ff5c}DS");
+    assert_eq!(finished_texts(&events), vec!["Bye <\u{ff5c}DS"; 4]);
+}
+
+#[test]
+fn text_artifacts_leave_other_response_streams_unchanged() {
+    // The marker in the middle of a block stays.
+    let events = deepseek_events(&[
+        ev_message_start(),
+        ev_text("Write <\u{ff5c}DSML\u{ff5c}function", 0),
+        ev_text("_calls to call a tool.", 0),
+        ev_block_stop(0),
+        ev_message_stop(StopReason::EndTurn),
+        ev_metadata(1, 1, 2),
+    ]);
+    let middle = format!("Write {DSML_MARKER} to call a tool.");
+    assert_eq!(streamed_text(&events), middle);
+
+    // Without artifacts the events are exactly those of a plain state.
+    let mut turn = deepseek_tool_turn(
+        Some("hmm"),
+        &["", "I'll search.", " \n\n", DSML_MARKER],
+        false,
+    );
+    turn.insert(1, ev_text("", 1));
+    let plain = run_events(state(), &turn);
+    for artifacts in [Vec::new(), vec![" ".to_string()]] {
+        assert_eq!(
+            run_events(state().with_text_artifacts(&artifacts), &turn),
+            plain
+        );
+    }
+    assert!(serde_json::to_string(&plain).unwrap().contains(DSML_MARKER));
+}
+
+#[test]
+fn step_mode_cuts_the_marker_from_each_step_message() {
+    let mut st = step_state(step_options()).with_text_artifacts(&dsml());
+    let turn = deepseek_tool_turn(
+        None,
+        &["Checking.\n\n<\u{ff5c}DSML", "\u{ff5c}function_calls"],
+        false,
+    );
+    let mut events: Vec<ResponseStreamEvent> = Vec::new();
+    for event in &turn {
+        events.extend(st.map_event(event));
+    }
+    assert!(st.step_complete());
+    let end = st.take_step();
+    events.extend(end.events);
+    let events: Vec<Value> = events
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect();
+    assert_eq!(streamed_text(&events), "Checking.");
+    let done: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "message")
+        .collect();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["item"]["id"], "msg_loop_2");
+    assert_eq!(done[0]["item"]["content"][0]["text"], "Checking.");
+    assert_eq!(end.tools.len(), 1);
+    assert_eq!(end.tools[0].name, "web_search");
+
+    // A step whose text is only the marker leaves no message item, even when
+    // the stream ends before the text block's stop.
+    let mut st = step_state(step_options()).with_text_artifacts(&dsml());
+    let mut events = Vec::new();
+    for event in [
+        ev_message_start(),
+        ev_text("\n\n", 1),
+        ev_text(DSML_MARKER, 1),
+    ] {
+        events.extend(st.map_event(&event));
+    }
+    events.extend(st.take_step().events);
+    let events: Vec<Value> = events
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect();
+    assert!(events.iter().all(|e| e["item"]["type"] != "message"));
+}

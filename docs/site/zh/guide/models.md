@@ -43,7 +43,7 @@ Bedrock 上的 OpenAI 模型使用简称调用：
 
 ## 其他模型
 
-Amazon Nova、DeepSeek 以及你的模型目录中的其他模型都通过 Bedrock Converse 提供，无需额外设置。xAI Grok 4 和 Moonshot Kimi K3 拒绝 `temperature` 和 `top_p`，网关会去掉这两个参数。模型的限制以 Bedrock 为准：模型不支持图片、工具、流式输出或结构化输出时，Bedrock 的错误会返回给客户端。
+Amazon Nova、DeepSeek 以及你的模型目录中的其他模型都通过 Bedrock Converse 提供，无需额外设置。xAI Grok 4 和 Moonshot Kimi K3 拒绝 `temperature` 和 `top_p`，网关会去掉这两个参数。DeepSeek V3.2 会在工具调用前的文本末尾留下一段自己的工具调用标记 `<｜DSML｜function_calls`，无论是否流式，网关都会把它去掉。模型的限制以 Bedrock 为准：模型不支持图片、工具、流式输出或结构化输出时，Bedrock 的错误会返回给客户端。
 
 Embeddings 使用单独的注册表，支持的模型系列见 [API 参考](../reference/api.md#embeddings)。
 

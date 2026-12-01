@@ -58,9 +58,12 @@ client.chat.completions.create(
 | Claude Opus 4.6 及更高版本、Sonnet 5 及更高版本、Haiku 5.5、Fable | 使用该推理强度的自适应思考 |
 | GPT-6.x                                                | `reasoning.effort`                 |
 | GPT-5.x 和 gpt-oss                                     | 客户端发送的原始请求               |
-| DeepSeek V3                                            | 字符串形式的推理强度               |
+| DeepSeek V3.1 和 V3.2、GLM-5、GLM-4.7                  | `low` 及以上发 `high`，`none` 和 `minimal` 发 `none` |
+| GLM-5.3                                                | 不发送，模型按默认强度推理         |
 
 对于思考预算，`low` 是 `max_tokens` 的 30%，`medium` 是 60%，更高的值比 `max_tokens` 少一个 token，且都不低于 1,024 个 token。如果预算给回答留下的空间太少，网关会提高发给 Bedrock 的 `max_tokens`。
+
+DeepSeek 和 GLM 只有收到 `high` 才会推理，Bedrock 还会拒绝它们的 `minimal`、`xhigh` 和 `max`，所以只要请求要求推理，网关就发送 `high`。GLM-5.3 始终推理，它的推理强度设置尚未在 Bedrock 上验证，因此网关不发送。每个模型对应的字符串写在 `config/models.toml` 的 `reasoning_effort_map` 中。
 
 ### 推理内容出现在哪里
 
@@ -75,3 +78,5 @@ client.chat.completions.create(
 ### 推理与工具
 
 模型先推理再调用工具时，下一个请求必须把这段推理连同它的签名一起带回去。Responses API 通过它的 `reasoning` 条目做到这一点。在 Chat Completions 上，只要你为网关提供签名密钥，网关就可以把推理放在工具调用的 ID 中，见[跨工具调用保留推理](configuration.md#跨工具调用保留推理)。
+
+DeepSeek V3.1 推理时不调用工具，开启推理后会直接作答。请求为它提供了可调用的工具（声明了工具，且 `tool_choice` 不是 `none`）时，网关不发送推理参数，模型就能调用工具。其他模型（包括 DeepSeek V3.2）照常保留推理。

@@ -1,0 +1,19 @@
+{
+  "output": {
+    "message": {
+      "role": "assistant",
+      "content": [
+        { "text": "I'll search for that.\n\n<｜DSML｜function_calls" },
+        {
+          "toolUse": {
+            "toolUseId": "tooluse_1",
+            "name": "web_search",
+            "input": { "query": "rust release" }
+          }
+        }
+      ]
+    }
+  },
+  "stopReason": "tool_use",
+  "usage": { "inputTokens": 120, "outputTokens": 25, "totalTokens": 145 }
+}

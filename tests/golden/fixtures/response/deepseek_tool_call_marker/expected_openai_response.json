@@ -1,0 +1,29 @@
+{
+  "id": "chatcmpl-x",
+  "object": "chat.completion",
+  "created": 1700000000,
+  "model": "deepseek.v3.2",
+  "system_fingerprint": "fp",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "I'll search for that.",
+        "tool_calls": [
+          {
+            "index": 0,
+            "id": "tooluse_1",
+            "type": "function",
+            "function": {
+              "name": "web_search",
+              "arguments": "{\"query\":\"rust release\"}"
+            }
+          }
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": { "prompt_tokens": 120, "completion_tokens": 25, "total_tokens": 145 }
+}

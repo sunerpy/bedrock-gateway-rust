@@ -25,7 +25,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::config::capabilities::ModelEntry;
-use crate::config::{BudgetRatios, Capability, ModelCapabilityConfig, ReasoningPath};
+use crate::config::{
+    BudgetRatios, Capability, ModelCapabilityConfig, ReasoningEffortMap, ReasoningPath,
+};
 use crate::domain::{ChatBackend, ModelCapabilities, ResponsesBackend};
 
 /// The exact-key name of the fallback entry in `config/models.toml` that
@@ -266,6 +268,14 @@ impl ModelCapabilities for ConfigModelCapabilities {
             .unwrap_or(ReasoningPath::None)
     }
 
+    fn reasoning_effort_map(&self, model: &str) -> Option<ReasoningEffortMap> {
+        // Like `reasoning_path`: the first matching entry only, no default.
+        let resolved = self.resolve_foundation(model);
+        let model_lower = resolved.to_lowercase();
+        self.matching_entry(&model_lower)
+            .and_then(|e| e.params.reasoning_effort_map.clone())
+    }
+
     fn responses_backend(&self, model: &str) -> ResponsesBackend {
         let canonical = self.resolve_foundation(model);
         match self
@@ -296,6 +306,15 @@ impl ModelCapabilities for ConfigModelCapabilities {
         self.config
             .entry_for_match(&canonical)
             .and_then(|e| e.params.available_regions.clone())
+    }
+
+    fn trailing_text_artifacts(&self, model: &str) -> Vec<String> {
+        // Like `beta_headers`: the first matching entry only, no default.
+        let resolved = self.resolve_foundation(model);
+        let model_lower = resolved.to_lowercase();
+        self.matching_entry(&model_lower)
+            .and_then(|e| e.params.trailing_text_artifacts.clone())
+            .unwrap_or_default()
     }
 }
 

@@ -63,7 +63,9 @@ OpenAI's models on Bedrock are called by short names:
 ## Other models
 
 Amazon Nova, DeepSeek and every other model in your catalog are served through Bedrock Converse with no extra setup.
-On xAI Grok 4 and Moonshot Kimi K3, which refuse `temperature` and `top_p`, the gateway drops both. A model's limits
+On xAI Grok 4 and Moonshot Kimi K3, which refuse `temperature` and `top_p`, the gateway drops both. DeepSeek V3.2 ends
+the text before a tool call with a fragment of its own tool-call markup, `<｜DSML｜function_calls`, which the gateway
+removes, streamed or not. A model's limits
 are Bedrock's: when a model does not support images, tools, streaming or structured output, Bedrock's error comes back
 to the client.
 

@@ -67,7 +67,9 @@ use crate::bedrock::web_search::{
     build_results_payload, error_payload, sanitize_query, tool_result_block, url_citations,
     web_search_call_id, CitationSources, Source, WebSearchErrorCode,
 };
-use crate::domain::{NormalizedResponsesRequest, ResponsesStream, WebSearchHeader};
+use crate::domain::{
+    Capability, NormalizedResponsesRequest, ResponsesStream, WebSearchHeader, WebSearchStatus,
+};
 use crate::error::{responses_error, AppError};
 use crate::openai::responses_schema::{
     OutputContentPart, ResponseContentPart, ResponseInputItem, ResponseOutputItem,
@@ -151,6 +153,29 @@ pub(crate) fn plan_web_search(
         gate,
         sources,
         used_in_answer: scan.map_or(0, |scan| scan.used_in_answer),
+    }
+}
+
+/// The status a request's response reports in the `X-Weniq-Web-Search`
+/// header, or `None` when the request did not send the header.
+///
+/// With the header `on` the gate is `Search` or `Unavailable`
+/// ([`plan_web_search`]); `Search` without a declaration is the tool loop that
+/// defers the first declaration to the next user message. A marked history
+/// declares the tool even when its calls cannot run, which still reports
+/// `unavailable`: no search runs for this request.
+pub(crate) fn web_search_status(
+    header: WebSearchHeader,
+    plan: &WebSearchPlan,
+) -> Option<WebSearchStatus> {
+    match header {
+        WebSearchHeader::Absent => None,
+        WebSearchHeader::Off => Some(WebSearchStatus::Off),
+        WebSearchHeader::On => Some(match plan.gate {
+            ExecGate::Search if plan.declared => WebSearchStatus::On,
+            ExecGate::Search => WebSearchStatus::Deferred,
+            ExecGate::Unavailable | ExecGate::Disabled => WebSearchStatus::Unavailable,
+        }),
     }
 }
 
@@ -427,6 +452,10 @@ impl Ctx<'_> {
         TranslateOptions {
             tool_search: self.lane == Lane::ToolSearch,
             web_search: true,
+            drop_signed_reasoning: !self
+                .provider
+                .caps()
+                .has(self.resolved, Capability::SignedReasoningReplay),
         }
     }
 
@@ -565,6 +594,7 @@ impl LoopState {
         ctx.provider.assemble_parsed(
             &self.step_req,
             ctx.resolved,
+            ctx.request_id,
             &self.parsed,
             force_caching_off,
             ctx.lane == Lane::ToolSearch,
@@ -829,11 +859,12 @@ pub(crate) async fn respond(
     };
     let mut state = LoopState::start(&ctx, &plan).await?;
     let max_calls = provider.web_search_limits().max_calls;
+    let text_artifacts = provider.caps().trailing_text_artifacts(&req.resolved_model);
     let (status, incomplete_details) = loop {
         let output = state.send_step(&ctx).await?;
         let ids = StepItemIds::for_step(&response_id, state.step);
         let step = state.step;
-        let mapped = map_step(&output, &ids, true)?;
+        let mapped = map_step(&output, &ids, true, &text_artifacts)?;
         state
             .usage
             .add_step(mapped.usage.as_ref(), mapped.reasoning_tokens);
@@ -1156,6 +1187,7 @@ pub(crate) async fn respond_stream(
         (state, first)
     };
     let gate = plan.gate;
+    let text_artifacts = provider.caps().trailing_text_artifacts(&req.resolved_model);
     let s = stream! {
         let ctx = Ctx {
             provider: &provider,
@@ -1213,7 +1245,8 @@ pub(crate) async fn respond_stream(
                     started,
                     citations: Some(Arc::new(state.sources.clone())),
                 },
-            );
+            )
+            .with_text_artifacts(&text_artifacts);
             // The step's reasoning and message items, in done order.
             let mut done_items: Vec<ResponseOutputItem> = Vec::new();
             let mut failure: Option<AppError> = None;

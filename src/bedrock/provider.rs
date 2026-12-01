@@ -80,7 +80,7 @@ use crate::bedrock::capsule::CapsuleRuntime;
 use crate::bedrock::client::{region_config_override, BedrockClients};
 use crate::bedrock::translate::{to_converse_args, ConverseArgs, ConverseExtras, ImageResolver};
 use crate::bedrock::{cache, reasoning, response, stream, tools};
-use crate::config::{AppSettings, RegionRoutingConfig};
+use crate::config::{AppSettings, Capability, RegionRoutingConfig};
 use crate::domain::{
     ChatProvider, ChatStream, ModelCapabilities, NormalizedChatRequest, RouteOverride,
 };
@@ -725,11 +725,29 @@ impl BedrockChatProvider {
                 OpenAiMessage::Tool { .. } => true,
                 _ => false,
             });
+        let tool_choice_none = matches!(
+            &chat.tool_choice,
+            crate::openai::schema::ToolChoice::String(choice) if choice == "none"
+        );
+        // A tool the model may call on this turn: declared, and `tool_choice`
+        // is not `none`. History tool calls alone offer nothing to call.
+        let offers_callable_tool =
+            chat.tools.as_ref().is_some_and(|tools| !tools.is_empty()) && !tool_choice_none;
         let capsule_encoder_on = self.capsule.encoder_enabled;
         let reasoning_outcome = match (
             chat.reasoning_effort,
             has_tool_context && caps.reasoning_path(resolved).requires_signature_replay(),
         ) {
+            (Some(_), _)
+                if offers_callable_tool && caps.has(resolved, Capability::NoReasoningWithTools) =>
+            {
+                tracing::debug!(
+                    request_id = %req.request_id,
+                    model = %resolved,
+                    "reasoning withheld for Chat tool request because the model does not call tools while thinking"
+                );
+                reasoning::ReasoningOutcome::default()
+            }
             (Some(effort), true) if capsule_encoder_on => {
                 tracing::debug!(
                     request_id = %req.request_id,
@@ -766,10 +784,6 @@ impl BedrockChatProvider {
         // Build a toolConfig from request tools + tool_choice. The llama skip is
         // computed HERE (composition layer) from the resolved model id.
         let skip_tool_choice = skip_tool_choice_for(resolved);
-        let tool_choice_none = matches!(
-            &chat.tool_choice,
-            crate::openai::schema::ToolChoice::String(choice) if choice == "none"
-        );
         let tool_config = match &chat.tools {
             // Bedrock has no `none` choice. Omitting toolConfig is the only
             // representation that prevents a fresh request selecting a tool.
@@ -953,6 +967,28 @@ impl BedrockChatProvider {
         Ok((args, cache_points_injected))
     }
 
+    /// Whether reasoning that Bedrock returns next to a tool call must carry
+    /// a signature for this request.
+    ///
+    /// Only reasoning paths that produce Bedrock signatures need the
+    /// `brtc_v1` capsule to replay them on the tool continuation; the request
+    /// side ([`Self::assemble`]) already decides with the same predicate.
+    /// Other paths return unsigned reasoning that Bedrock continues without,
+    /// so the response mappers render it inline and keep the raw tool call
+    /// ids instead of failing the response.
+    fn signed_reasoning_required(&self, req: &NormalizedChatRequest) -> bool {
+        self.caps
+            .reasoning_path(&req.resolved_model)
+            .requires_signature_replay()
+    }
+
+    /// The literal strings the response mappers cut from the end of each text
+    /// block for this request's model (`params.trailing_text_artifacts`);
+    /// empty for every model that declares none.
+    fn text_artifacts(&self, req: &NormalizedChatRequest) -> Vec<String> {
+        self.caps.trailing_text_artifacts(&req.resolved_model)
+    }
+
     /// Resolve a per-request region override from the region-routing table.
     ///
     /// `None` means "use the home-region client and the original model id". When
@@ -1134,11 +1170,13 @@ impl ChatProvider for BedrockChatProvider {
         // the parity-tested pure mapper.
         let output_json = converse_output_to_json(&output);
         let message_id = format!("chatcmpl-{}", req_id());
-        response::from_converse_output(
+        response::from_converse_output_with_text_artifacts(
             &output_json,
             &req.request.model,
             &message_id,
             Some(&self.capsule),
+            self.signed_reasoning_required(req),
+            &self.text_artifacts(req),
         )
     }
 
@@ -1176,6 +1214,8 @@ impl ChatProvider for BedrockChatProvider {
             req.request_id.clone(),
             req.received_at,
             Some(Arc::clone(&self.capsule)),
+            self.signed_reasoning_required(req),
+            self.text_artifacts(req),
         ))
     }
 }

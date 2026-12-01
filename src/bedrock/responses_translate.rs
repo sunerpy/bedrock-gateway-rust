@@ -31,7 +31,9 @@
 //!   gateway's opaque `encrypted_content` envelope with text/signature intact.
 //!   A reasoning item without that envelope is another provider's (a GPT turn's
 //!   OpenAI ciphertext, or no `encrypted_content`) and is skipped; a malformed
-//!   gateway envelope is a 400.
+//!   gateway envelope is a 400. A model without the `signed_reasoning_replay`
+//!   capability (another Converse model after Claude) gets none of the signed
+//!   or redacted blocks, since Converse answers 400 to them there.
 //!
 //! Contiguous same-role turns are merged / split with the SAME rule the chat
 //! path uses ([`crate::bedrock::tools::should_split_same_role_merge`]): tool-only
@@ -92,8 +94,8 @@ use crate::bedrock::tools::{
     convert_tool_spec, should_split_same_role_merge, tool_message_to_tool_result_turn,
 };
 use crate::bedrock::translate::{
-    json_object_schema, json_output_config, needs_strict_text_format_field, parse_image_data_uri,
-    ImageResolver,
+    is_signed_reasoning_block, json_object_schema, json_output_config,
+    needs_strict_text_format_field, parse_image_data_uri, ImageResolver,
 };
 use crate::bedrock::web_search::{
     tool_result_block, web_search_tool_schema, WEB_SEARCH_CALL_ID_PREFIX,
@@ -502,7 +504,7 @@ pub(crate) enum ResponsesToolKind {
     /// `tool_search_call` output item.
     ToolSearch,
     /// The gateway-executed synthetic web search tool (plan C2): the gateway
-    /// runs Claude's call itself and reports it as a `web_search_call` item.
+    /// runs the model's call itself and reports it as a `web_search_call` item.
     WebSearch,
 }
 
@@ -1036,6 +1038,12 @@ pub(crate) struct TranslateOptions {
     /// The request declares the gateway's web search: replayed gateway
     /// reasoning without the web search mark is dropped.
     pub web_search: bool,
+    /// The model lacks [`Capability::SignedReasoningReplay`]: the blocks of
+    /// replayed gateway reasoning that carry a signature or
+    /// `redactedContent` are dropped, and a reasoning item left with no
+    /// block adds no turn. Web search carriers still replay. `false`, the
+    /// default, replays every block.
+    pub drop_signed_reasoning: bool,
 }
 
 /// The parsed `input` before reframing: per-item turns, the system blocks
@@ -1087,9 +1095,9 @@ fn push_non_empty_text_block(blocks: &mut Vec<Value>, text: &str) {
 /// contiguous same-role turns with the shared chat reframing rule.
 ///
 /// `model_id` is the resolved model id used for the image-modality gate and for
-/// any downstream Bedrock call; `resolver` decodes/fetches images; `caps` is
-/// accepted for parity with the chat translate signature (reserved for future
-/// capability-driven branching — currently unused in the input parse itself).
+/// any downstream Bedrock call; `resolver` decodes/fetches images; `caps`
+/// decides the no-prefill continuation and whether replayed signed reasoning
+/// reaches the model ([`TranslateOptions::drop_signed_reasoning`]).
 ///
 /// # Errors
 /// Returns [`AppError::BadRequest`] for an unsatisfiable `text.format`, an
@@ -1125,6 +1133,7 @@ pub async fn to_responses_converse_input_with(
     let opts = TranslateOptions {
         tool_search,
         web_search: false,
+        drop_signed_reasoning: !caps.has(model_id, Capability::SignedReasoningReplay),
     };
     let parsed = parse_responses_input(req, model_id, resolver, opts).await?;
     Ok(ResponsesConverseInput {
@@ -1291,6 +1300,7 @@ async fn parse_input_items(
 ) -> Result<Vec<Turn>, AppError> {
     let tool_search = opts.tool_search;
     let mut turns: Vec<Turn> = Vec::new();
+    let mut dropped_blocks: usize = 0;
     let top_level_searched = if tool_search {
         searched_top_level_functions(items)?
     } else {
@@ -1495,6 +1505,25 @@ async fn parse_input_items(
                     // synthetic tool. Sticky marks put all of it first, so this
                     // removes thinking from the start of the history only.
                     GatewayEnvelope::Reasoning { marked: false, .. } if opts.web_search => {}
+                    // A model without `signed_reasoning_replay` (the
+                    // conversation moved here from Claude) answers 400 to a
+                    // signature or redactedContent. Those blocks go; an item
+                    // left with none adds no turn, as if it were absent.
+                    GatewayEnvelope::Reasoning { blocks, .. } if opts.drop_signed_reasoning => {
+                        let (dropped, kept): (Vec<Value>, Vec<Value>) =
+                            blocks.into_iter().partition(|block| {
+                                block
+                                    .get("reasoningContent")
+                                    .is_some_and(is_signed_reasoning_block)
+                            });
+                        dropped_blocks += dropped.len();
+                        if !kept.is_empty() {
+                            turns.push(Turn {
+                                role: "assistant".to_string(),
+                                content: kept,
+                            });
+                        }
+                    }
                     GatewayEnvelope::Reasoning { blocks, .. } => turns.push(Turn {
                         role: "assistant".to_string(),
                         content: blocks,
@@ -1524,6 +1553,13 @@ async fn parse_input_items(
                 }
             }
         }
+    }
+    if dropped_blocks > 0 {
+        tracing::debug!(
+            model = %model_id,
+            dropped_blocks,
+            "replayed signed reasoning dropped: the model does not accept it"
+        );
     }
     Ok(turns)
 }

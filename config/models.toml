@@ -88,7 +88,38 @@
 #                               the answer. The flag only gates running a search;
 #                               a conversation that already declared the tool
 #                               keeps declaring it, so its replayed thinking
-#                               stays valid. Set on Claude Sonnet 5.5 and Opus 5.5.
+#                               stays valid. Set on Claude Sonnet 5.5 and Opus 5.5
+#                               and on the zai.glm, moonshotai.kimi-k3 and
+#                               deepseek.v3 entries (live 2026-12-01: GLM-5, 4.7
+#                               and 4.7-flash, Kimi K3 and K3.1, DeepSeek V3.1
+#                               and V3.2). Not on MiniMax M2.x, which kept
+#                               searching until the per-answer limit.
+#   no_reasoning_with_tools   – this model does not call tools while it thinks;
+#                               when set and a request offers a tool the model
+#                               may call (/chat/completions: non-empty tools with
+#                               tool_choice other than "none"; /responses: a tool
+#                               the gateway declares to Bedrock, hosted tools
+#                               being dropped, with tool_choice other than
+#                               "none"), the gateway sends no reasoning fields so
+#                               the model can call the tool. Requests without such
+#                               a tool keep the requested effort. Set on DeepSeek
+#                               V3.1.
+#   signed_reasoning_replay   – this model accepts signed reasoning in a replayed
+#                               assistant turn: reasoningText with its signature,
+#                               and redactedContent. The gateway replays those
+#                               blocks (/responses reasoning envelopes,
+#                               /chat/completions reasoning capsules) only to a
+#                               model with this flag. Other Converse models answer
+#                               400 to either field (live 2026-12-01 on zai.glm-5
+#                               and deepseek.v3.2: "This model doesn't support the
+#                               reasoningContent.reasoningText.signature field"),
+#                               so when a conversation moves to one of them from
+#                               Claude, the gateway drops those blocks and keeps
+#                               the turn's text and tool calls. A model that
+#                               returns signed or redacted reasoning itself needs
+#                               the flag to get it back. Set on the
+#                               anthropic.claude catch-all (every Claude id) and
+#                               on the openai.gpt-6 family entry.
 #
 # reasoning_path — selects the shape of the reasoning config the gateway emits:
 #   adaptive_thinking – additionalModelRequestFields.thinking=
@@ -96,12 +127,34 @@
 #                       output_config.effort derived from reasoning_effort.
 #   budget_tokens     – reasoning_config={type:"enabled",budget_tokens:N} where N
 #                       is computed from max_tokens via budget_ratios below.
-#   deepseek_string   – reasoning_config sent as a bare string "low"|"medium"|"high".
+#   deepseek_string   – reasoning_config sent as a bare string, the effort itself
+#                       or its reasoning_effort_map entry (DeepSeek, Z.ai GLM).
 #   openai_effort     – reasoning={effort:"<effort>"} (OpenAI GPT models on
 #                       Converse); the effort is passed through verbatim and the
 #                       upstream rejects values a model does not accept.
-#   none              – the model has no extended-thinking mode; reasoning_effort
-#                       is ignored.
+#   none              – the model has no extended-thinking mode, or the gateway
+#                       leaves it at its default; reasoning_effort is ignored.
+#
+# reasoning_effort_map — optional [model.params] inline table giving the string
+#   a model takes for each OpenAI effort name (none, minimal, low, medium, high,
+#   xhigh, max), e.g. reasoning_effort_map = { medium = "high" }. Applies on
+#   every path that sends an effort string (adaptive_thinking, deepseek_string,
+#   openai_effort); a level the table leaves out is sent verbatim, and
+#   budget_tokens ignores the table. An unknown key fails the parse. Like every
+#   parameter it comes from the first matching entry only.
+#
+# trailing_text_artifacts — optional [model.params] list of literal strings a
+#   model leaves at the end of a text block, such as a fragment of its native
+#   tool-call markup before a toolUse block. When a text block ends with one,
+#   optionally followed by whitespace, every Converse render path (Chat and
+#   Responses, stream and non-stream, and the web search loop) cuts it off with
+#   the whitespace around it; a block that held nothing else counts as no text.
+#   A string that is not at the end of its block is kept. A stream holds back
+#   only the tail that could still turn into one (trailing whitespace, a
+#   partial match) until the next text or the end of the block. Entries are
+#   matched literally after trimming their surrounding whitespace. Mantle
+#   passthrough is untouched, and a model without the list renders unchanged.
+#   Like every parameter it comes from the first matching entry only.
 
 # anthropic_beta header value injected when a model carries the context_1m_beta
 # capability — this opt-in token enables the 1-million-token context window.
@@ -461,10 +514,13 @@ reasoning_path = "adaptive_thinking"
 # Family catch-all: any unlisted anthropic.claude-* id auto-gets caching support.
 # MUST stay LAST among claude entries — matching is first-match substring, so
 # specific claude-* entries above win; this only catches NEW/unlisted Claude ids.
-# It grants no capability flags: flags are a union over every matching entry,
-# so a flag here would reach every Claude id.
+# Its params reach only unlisted ids, but its flags reach EVERY Claude id: flags
+# are a union over every matching entry. So it carries only a flag that holds
+# for the whole family: signed_reasoning_replay. Signed and redacted thinking is
+# Claude's own reasoning format, and every Claude id keeps getting it back
+# exactly as it did before the flag existed.
 match = "anthropic.claude"
-capabilities = []
+capabilities = ["signed_reasoning_replay"]
 [model.params]
 cache_min_tokens = 4096 # conservative floor for unlisted Claude versions
 
@@ -485,15 +541,75 @@ max_cache_tokens = 20000 # Nova prompt-cache ceiling, in tokens
 
 
 # ---------------------------------------------------------------------------
-# DeepSeek v3 — string-form reasoning path
+# DeepSeek V3.x — string-form reasoning path
 # ---------------------------------------------------------------------------
-# DeepSeek v3 expects reasoning configured as a bare string ("low"|"medium"|
-# "high") rather than a budget_tokens object, so it uses the deepseek_string path.
+# DeepSeek V3.1 (deepseek.v3-v1:0) and V3.2 (deepseek.v3.2) take reasoning as a
+# bare string in reasoning_config rather than a budget_tokens object, so they use
+# the deepseek_string path. Live (2026-12-01, us-east-2 Converse): thinking is
+# off by default and only "high" turns it on; "none", "low" and "medium" leave
+# it off, "minimal" and "xhigh" return 400 ("Input should be 'none', 'low',
+# 'medium' or 'high'") and "max" returns 400 ("'reasoning_effort' value 'max'
+# is not supported by this model"). The map sends "high" for every effort that
+# asks for reasoning and "none" for the two that do not.
 [[model]]
+# Web search (live 2026-12-01, local gateway with AgentCore Web Search, effort
+# medium): searches, cited answers and follow-up turns completed on DeepSeek
+# V3.1 (reasoning is withheld when the search tool is offered, see
+# no_reasoning_with_tools) and V3.2 (its tool-call marker is stripped, see
+# trailing_text_artifacts). One V3.2 stream in six ended with the gateway's
+# "no answer" message after its searches.
 match = "deepseek.v3"
-capabilities = []
+capabilities = ["web_search"]
 [model.params]
 reasoning_path = "deepseek_string"
+reasoning_effort_map = { none = "none", minimal = "none", low = "high", medium = "high", high = "high", xhigh = "high", max = "high" }
+# Live (2026-12-01, us-east-2, also in a direct Converse call): V3.2 ends the
+# text block before a toolUse block with a fragment of its native tool-call
+# markup, "I'll search for that.\n\n<｜DSML｜function_calls" or only
+# "\n\n<｜DSML｜function_calls". The bars are U+FF5C FULLWIDTH VERTICAL LINE,
+# hence the escapes. Bedrock still parses the tool call; only the text keeps
+# the marker, which clients show and replay. V3.1 does not emit it.
+trailing_text_artifacts = ["<\uFF5CDSML\uFF5Cfunction_calls"]
+
+[[model]]
+# DeepSeek V3.1 only ("deepseek.v3.2" does not contain this substring). Live
+# (2026-12-01): with reasoning_config "high" and tools declared it answered
+# without calling any tool (2 of 2); its thinking mode makes no tool calls,
+# while V3.2 calls tools while thinking. Params still come from `deepseek.v3`
+# above, which matches first; this entry only adds the flag.
+match = "deepseek.v3-v1"
+capabilities = ["no_reasoning_with_tools"]
+
+# ---------------------------------------------------------------------------
+# Z.ai GLM — string-form reasoning path
+# ---------------------------------------------------------------------------
+[[model]]
+# GLM-5.3 (profile-only: us.zai.glm-5.3, global.zai.glm-5.3) — MUST stay BEFORE
+# `zai.glm`: params come from the FIRST substring match and "zai.glm" is a
+# substring of "zai.glm-5.3". AWS model card: thinking is always on and
+# reasoning_effort takes low..max (default max; none and minimal are refused).
+# Unverified here: this account gets 403 on GLM-5.3, so the effort knob was
+# never probed. reasoning_path "none" sends no reasoning fields and the model
+# thinks at its default.
+match = "zai.glm-5.3"
+capabilities = []
+[model.params]
+reasoning_path = "none"
+
+[[model]]
+# GLM-5, GLM-4.7 and GLM-4.7-Flash. Live (2026-12-01, us-east-2 Converse, the
+# same probe as DeepSeek above): reasoning_config takes the same bare string,
+# thinking is off by default and only "high" turns it on; "minimal", "xhigh"
+# and "max" return 400, and the object form {type, budget_tokens} returns 400.
+# Web search (live 2026-12-01, local gateway with AgentCore Web Search, effort
+# medium): searches, cited answers and follow-up turns completed on GLM-5,
+# GLM-4.7 and GLM-4.7-flash. GLM-5.3 matches this entry too; it is unverified
+# because the account has no access to it.
+match = "zai.glm"
+capabilities = ["web_search"]
+[model.params]
+reasoning_path = "deepseek_string"
+reasoning_effort_map = { none = "none", minimal = "none", low = "high", medium = "high", high = "high", xhigh = "high", max = "high" }
 
 # ---------------------------------------------------------------------------
 # xAI Grok 4 and Moonshot Kimi K3
@@ -510,8 +626,11 @@ match = "xai.grok-4"
 capabilities = ["drop_sampling_params"]
 
 [[model]]
+# Web search (live 2026-12-01, local gateway with AgentCore Web Search, effort
+# medium): searches, cited answers and follow-up turns completed on Kimi K3
+# and Kimi K3.1 (both match this entry).
 match = "moonshotai.kimi-k3"
-capabilities = ["drop_sampling_params"]
+capabilities = ["drop_sampling_params", "web_search"]
 
 # ---------------------------------------------------------------------------
 # OpenAI GPT-5.x via bedrock-mantle
@@ -624,6 +743,15 @@ match = "openai.gpt-6-astra"
 capabilities = ["drop_sampling_params", "openai_text_format"]
 [model.params]
 reasoning_path = "openai_effort"
+
+[[model]]
+# GPT-6 family flags. GPT-6 on Converse returns its reasoning as redactedContent,
+# which the gateway keeps replaying to it, hence signed_reasoning_replay. No
+# params, and MUST stay AFTER every specific openai.gpt-6* entry above: params
+# come from the FIRST substring match, so those entries keep theirs, while flags
+# are the UNION of every match and this one reaches each GPT-6 id.
+match = "openai.gpt-6"
+capabilities = ["signed_reasoning_replay"]
 
 # ---------------------------------------------------------------------------
 # gpt-oss chat models via bedrock-mantle (chat_backend, /chat/completions ONLY)

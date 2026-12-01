@@ -1,4 +1,4 @@
-//! Gateway-executed web search for Claude on the Responses surface (plan C2).
+//! Gateway-executed web search on the Responses surface (plan C2).
 //!
 //! When a `/responses` request carries `X-Weniq-Web-Search: on` and the model
 //! has the `web_search` capability, the gateway declares one synthetic tool,

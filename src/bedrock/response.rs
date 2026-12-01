@@ -47,6 +47,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::bedrock::capsule::{encode_capsule, reasoning_block_is_valid, CapsuleRuntime};
+use crate::bedrock::text_artifacts::strip_trailing;
 use crate::bedrock::tokens::{compute_token_usage, estimate_reasoning_tokens};
 use crate::error::AppError;
 use crate::openai::schema::{
@@ -61,18 +62,55 @@ use crate::openai::schema::{
 /// `stopReason`. `model` is echoed verbatim into the response; `message_id`
 /// becomes the response `id`.
 ///
+/// With an enabled `capsule` encoder, signed and redacted reasoning before the
+/// tool calls is sealed into `brtc_v1` tool call ids.
+/// `signed_reasoning_required` is `true` when the request's reasoning path
+/// produces Bedrock signatures that a tool continuation must replay
+/// ([`ReasoningPath::requires_signature_replay`](crate::config::ReasoningPath::requires_signature_replay)).
+/// Unsigned reasoning next to a tool call then fails the response; when it is
+/// `false`, unsigned reasoning is only rendered inline.
+///
 /// Ports `_create_response` (bedrock.py:1315-1405) together with the call-site
 /// token extraction (bedrock.py:621-648).
 ///
 /// # Errors
 ///
 /// Returns [`AppError::Internal`] if the output is missing the
-/// `output.message.content` array (a malformed upstream response).
+/// `output.message.content` array (a malformed upstream response), or, with an
+/// enabled encoder, if reasoning that must be replayed cannot be sealed into
+/// the tool call ids.
 pub fn from_converse_output(
     output: &Value,
     model: &str,
     message_id: &str,
     capsule: Option<&CapsuleRuntime>,
+    signed_reasoning_required: bool,
+) -> Result<ChatResponse, AppError> {
+    from_converse_output_with_text_artifacts(
+        output,
+        model,
+        message_id,
+        capsule,
+        signed_reasoning_required,
+        &[],
+    )
+}
+
+/// [`from_converse_output`] for a model with trailing text artifacts
+/// (`params.trailing_text_artifacts`): each text block loses the artifact at
+/// its end ([`crate::bedrock::text_artifacts`]), and a block that held only an
+/// artifact counts as no text. With no artifacts the two are the same.
+///
+/// # Errors
+///
+/// As [`from_converse_output`].
+pub fn from_converse_output_with_text_artifacts(
+    output: &Value,
+    model: &str,
+    message_id: &str,
+    capsule: Option<&CapsuleRuntime>,
+    signed_reasoning_required: bool,
+    text_artifacts: &[String],
 ) -> Result<ChatResponse, AppError> {
     // --- Extract content blocks (output.message.content) ---------------------
     let content = output
@@ -140,13 +178,19 @@ pub fn from_converse_output(
                 },
             });
         } else if let Some(reasoning_block) = c.get("reasoningContent") {
-            if capsule.is_some() && tool_use_seen {
+            // A tool continuation must replay signed and redacted reasoning,
+            // and any reasoning of a path that signs it (unsigned reasoning
+            // there fails below). Unsigned reasoning of a path that never
+            // signs needs no replay: it only renders inline.
+            let must_replay = capsule.is_some()
+                && (signed_reasoning_required || reasoning_block_is_valid(reasoning_block));
+            if must_replay && tool_use_seen {
                 return Err(AppError::Internal(
                     "interleaved reasoning after tool use is not representable in a brtc_v1 capsule"
                         .to_string(),
                 ));
             }
-            if capsule.is_some() {
+            if must_replay {
                 if reasoning_block_is_valid(reasoning_block) {
                     reasoning_blocks.push(reasoning_block.clone());
                 } else {
@@ -161,8 +205,14 @@ pub fn from_converse_output(
                 reasoning.push_str(t);
             }
         } else if let Some(t) = c.get("text").and_then(Value::as_str) {
-            // Mirrors Python: last text block wins (assignment, not append).
-            text = t.to_string();
+            match strip_trailing(t, text_artifacts) {
+                // A block that held only an artifact is no text: it does not
+                // replace an earlier block's text.
+                Some("") => {}
+                Some(kept) => text = kept.to_string(),
+                // Mirrors Python: last text block wins (assignment, not append).
+                None => text = t.to_string(),
+            }
         }
         // Unknown blocks are ignored (Python logs a warning; parity-neutral).
     }

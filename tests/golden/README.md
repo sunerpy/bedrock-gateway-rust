@@ -142,11 +142,15 @@ over the static fixture and asserts semantic parity:
   `normalize_tool_result_turns` / `inject_placeholder_tool_config`, and
   `cache::{decorate_system_blocks,decorate_messages}` — exactly the order
   `bedrock::provider::BedrockChatProvider::assemble` uses.
-- **response** → `bedrock::response::from_converse_output`.
-- **streaming** → `bedrock::stream::StreamState::map_event`, fed typed
+- **response** → `bedrock::response::from_converse_output_with_text_artifacts`,
+  with the case model's `trailing_text_artifacts` from the shipped
+  `config/models.toml` (none for most models).
+- **streaming** → `bedrock::stream::StreamState::map_event_chunks` per event and
+  `finish` at the end, as the stream driver calls them, fed typed
   `aws_sdk_bedrockruntime` events reconstructed from the compact
-  `bedrock_events.jsonl` shape. The router's terminal `data: [DONE]` is appended
-  by the test (the state machine never emits it).
+  `bedrock_events.jsonl` shape, with the case model's trailing text artifacts as
+  for **response**. The router's terminal `data: [DONE]` is appended by the test
+  (the state machine never emits it).
 - **embeddings** → the public `CohereCodec` / `TitanCodec` / `NovaCodec`
   (`EmbeddingBodyCodec`) `encode`/`decode`, plus the float/base64 `build_data`
   formatting.
@@ -183,10 +187,12 @@ over the static fixture and asserts semantic parity:
 | response    | `finish_reason_length`        | `max_tokens` → `length` |
 | response    | `finish_reason_content_filter`| `content_filtered` → `content_filter` |
 | response    | `usage_fallback_no_total`     | no `totalTokens` → `total = input + output` |
+| response    | `deepseek_tool_call_marker`   | DeepSeek V3.2's `<｜DSML｜function_calls` cut from the text before a `toolUse` block (`trailing_text_artifacts`) |
 | streaming   | `text_sequence`               | role → content deltas → finish → usage → `[DONE]` |
 | streaming   | `reasoning_think_sequence`    | `<think>` open, accumulate, `</think>` on text transition |
 | streaming   | `think_open_at_stop_closes`   | `<think>` open at `messageStop` → `</think>`, finish deferred |
 | streaming   | `tool_use_sequence`           | tool start + input fragments + `tool_calls` finish + usage |
+| streaming   | `deepseek_tool_call_marker`   | the marker split over deltas is held back and dropped at the text block's stop |
 | embeddings  | `cohere_float`                | Cohere encode body + float decode |
 | embeddings  | `cohere_base64`               | Cohere encode + base64 (LE f32 bytes) format |
 | embeddings  | `titan_float`                 | Titan encode `{inputText}` + single-vector decode |

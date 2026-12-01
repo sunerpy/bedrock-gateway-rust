@@ -73,6 +73,7 @@ use crate::bedrock::responses_response::{
 use crate::bedrock::responses_translate::{
     encode_reasoning_envelope_with, ResponsesToolKind, ResponsesToolRegistry, WEB_SEARCH_MARK,
 };
+use crate::bedrock::text_artifacts::TrailingArtifacts;
 use crate::bedrock::tokens::estimate_reasoning_tokens;
 use crate::bedrock::web_search::{url_citations, CitationSources};
 use crate::domain::ResponsesStream;
@@ -280,6 +281,10 @@ pub struct ResponsesStreamState {
     /// `metadata` arrived in step mode: the step is over.
     step_done: bool,
     citations: Option<Arc<CitationSources>>,
+
+    /// Holds back the tail of a text block that may be one of the model's
+    /// trailing text artifacts; inert without artifacts.
+    text_artifacts: TrailingArtifacts,
 }
 
 impl ResponsesStreamState {
@@ -379,7 +384,19 @@ impl ResponsesStreamState {
             step_mode: options.step_mode,
             step_done: false,
             citations: options.citations,
+            text_artifacts: TrailingArtifacts::default(),
         }
+    }
+
+    /// Cut `artifacts` (the model's `params.trailing_text_artifacts`) from the
+    /// end of every text block ([`crate::bedrock::text_artifacts`]). A text
+    /// delta then streams only what can no longer be cut; the held tail
+    /// neither opens the message item nor reaches its text until the end of
+    /// its block releases it. Without artifacts the stream is unchanged.
+    #[must_use]
+    pub fn with_text_artifacts(mut self, artifacts: &[String]) -> Self {
+        self.text_artifacts = TrailingArtifacts::new(artifacts);
+        self
     }
 
     /// In step mode: `metadata` arrived and the step is over; read it with
@@ -393,6 +410,7 @@ impl ResponsesStreamState {
     pub(crate) fn take_step(&mut self) -> StepEnd {
         let mut events = Vec::new();
         self.ensure_started(&mut events);
+        self.release_held_text(&mut events);
         self.close_message_item(&mut events);
         self.close_reasoning_item(&mut events);
         self.tally(&events);
@@ -510,6 +528,11 @@ impl ResponsesStreamState {
             _ => "unknown",
         };
         self.ensure_started(&mut out);
+        // The end of a text block releases its held-back tail before the
+        // event's own items, so that text precedes them.
+        if self.text_artifacts.ended_by(event) {
+            self.release_held_text(&mut out);
+        }
 
         match event {
             // messageStart → role known; envelope already started. No item yet
@@ -646,16 +669,15 @@ impl ResponsesStreamState {
                 // A text block closes any open reasoning item first (reasoning
                 // always precedes the message item).
                 self.close_reasoning_item(out);
-                self.ensure_message_item(out);
-                self.message_text.push_str(text);
-                let seq = self.next_seq();
-                out.push(ResponseStreamEvent::OutputTextDelta {
-                    item_id: self.message_item_id(),
-                    output_index: self.message_output_index,
-                    content_index: 0,
-                    delta: text.clone(),
-                    sequence_number: seq,
-                });
+                if self.text_artifacts.is_active() {
+                    // Held-back text opens nothing.
+                    let released = self.text_artifacts.push(block_index, text);
+                    if !released.is_empty() {
+                        self.emit_text(&released, out);
+                    }
+                } else {
+                    self.emit_text(text, out);
+                }
             }
 
             // Reasoning content → reasoning item, BEFORE the message item.
@@ -866,6 +888,30 @@ impl ResponsesStreamState {
         });
     }
 
+    /// Stream `text` as one `output_text.delta`, opening the message item
+    /// first if needed.
+    fn emit_text(&mut self, text: &str, out: &mut Vec<ResponseStreamEvent>) {
+        self.ensure_message_item(out);
+        self.message_text.push_str(text);
+        let seq = self.next_seq();
+        out.push(ResponseStreamEvent::OutputTextDelta {
+            item_id: self.message_item_id(),
+            output_index: self.message_output_index,
+            content_index: 0,
+            delta: text.to_string(),
+            sequence_number: seq,
+        });
+    }
+
+    /// The text block whose tail is held back ended: stream what the rule
+    /// keeps of the tail. A held artifact is dropped and opens nothing.
+    fn release_held_text(&mut self, out: &mut Vec<ResponseStreamEvent>) {
+        let text = self.text_artifacts.finish();
+        if !text.is_empty() {
+            self.emit_text(&text, out);
+        }
+    }
+
     /// Open the message output item (added + content_part.added) if not open.
     fn ensure_message_item(&mut self, out: &mut Vec<ResponseStreamEvent>) {
         if self.message_open {
@@ -1050,6 +1096,8 @@ impl ResponsesStreamState {
         // these on messageStop / contentBlockStop, but a truncated stream may
         // not). Order mirrors the non-stream mapper: reasoning, message, then
         // function_call items (#8 flushes tool blocks left open at truncation).
+        // A text tail still held back is released into the message first.
+        self.release_held_text(&mut out);
         self.close_message_item(&mut out);
         self.close_reasoning_item(&mut out);
         // Never synthesize output_item.done for a tool block Bedrock did not
@@ -1206,13 +1254,16 @@ impl ResponsesStreamState {
 
         // Reuse the non-stream assembly (T10). On the unexpected error path
         // (malformed reconstruction), fall back to a minimal completed envelope
-        // so the stream still terminates cleanly.
+        // so the stream still terminates cleanly. No text artifacts: the
+        // streamed text was already cut, and the completed response must
+        // carry exactly the text the deltas did.
         from_converse_output_to_responses_with_tools(
             &output,
             &self.request,
             &self.model,
             &self.response_id,
             &self.tool_registry,
+            &[],
         )
         .unwrap_or_else(|_| {
             let mut resp = self.in_progress_response();
@@ -1382,6 +1433,8 @@ fn now_unix_secs() -> i64 {
 /// The Responses protocol has no terminal sentinel; codex terminates on
 /// `response.completed`. This stream yields typed events and then ENDS.
 ///
+/// `text_artifacts` are the model's `params.trailing_text_artifacts`
+/// ([`ResponsesStreamState::with_text_artifacts`]).
 pub(crate) fn converse_stream_to_openai_responses(
     output: ConverseStreamOutputOp,
     model: String,
@@ -1389,6 +1442,7 @@ pub(crate) fn converse_stream_to_openai_responses(
     request: ResponsesRequest,
     tool_registry: ResponsesToolRegistry,
     runtime: ResponsesStreamRuntime,
+    text_artifacts: Vec<String>,
 ) -> ResponsesStream {
     let s = stream! {
         let mut receiver = output.stream;
@@ -1404,7 +1458,8 @@ pub(crate) fn converse_stream_to_openai_responses(
             request_id,
             start,
             tool_registry,
-        );
+        )
+        .with_text_artifacts(&text_artifacts);
         loop {
             match tokio::time::timeout(idle_timeout, receiver.recv()).await {
                 Ok(Ok(Some(event))) => {
@@ -1475,6 +1530,7 @@ pub(crate) fn converse_stream_to_openai_responses(
 /// usage formula and the tool-call safety rules (no `done` for truncated,
 /// filtered or errored calls) are the Converse path's. A Messages `error`
 /// event, a receiver error or an idle timeout becomes one `response.failed`.
+/// `text_artifacts` as in [`converse_stream_to_openai_responses`].
 pub(crate) fn invoke_stream_to_openai_responses(
     output: InvokeModelWithResponseStreamOutput,
     model: String,
@@ -1482,6 +1538,7 @@ pub(crate) fn invoke_stream_to_openai_responses(
     request: ResponsesRequest,
     tool_registry: ResponsesToolRegistry,
     runtime: ResponsesStreamRuntime,
+    text_artifacts: Vec<String>,
 ) -> ResponsesStream {
     let s = stream! {
         let mut receiver = output.body;
@@ -1497,7 +1554,8 @@ pub(crate) fn invoke_stream_to_openai_responses(
             request_id,
             start,
             tool_registry,
-        );
+        )
+        .with_text_artifacts(&text_artifacts);
         let mut adapter = MessagesStreamAdapter::new();
         'events: loop {
             match tokio::time::timeout(idle_timeout, receiver.recv()).await {

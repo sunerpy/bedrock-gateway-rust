@@ -22,6 +22,10 @@
 //! 5. None / unsupported (bedrock.py:1186-1189): no reasoning fields at all;
 //!    `reasoning_effort` is ignored.
 //!
+//! On paths 1, 3 and 4 the `<effort>` string is the model's configured
+//! `reasoning_effort_map` entry when it has one (GLM and DeepSeek only think
+//! on `"high"`), otherwise the OpenAI effort name verbatim.
+//!
 //! DE-HARDCODING CONTRACT: every path/ratio decision is read from
 //! [`crate::domain::ModelCapabilities`] (config), never from model-id literals
 //! or inline magic numbers. The only constants here are the Bedrock *wire* field
@@ -98,6 +102,15 @@ pub fn effort_str(effort: ReasoningEffort) -> &'static str {
     }
 }
 
+/// The effort string sent for `model`: the model's `reasoning_effort_map`
+/// entry for `effort` when config maps it, otherwise [`effort_str`] verbatim.
+fn wire_effort(model: &str, effort: ReasoningEffort, caps: &dyn ModelCapabilities) -> String {
+    let name = effort_str(effort);
+    caps.reasoning_effort_map(model)
+        .and_then(|map| map.get(name).map(str::to_string))
+        .unwrap_or_else(|| name.to_string())
+}
+
 /// Compute the Claude `budget_tokens` value for a reasoning effort.
 ///
 /// Pure port of `_calc_budget_tokens` (bedrock.py:1679-1689): `low` and
@@ -153,6 +166,9 @@ fn scale(max_tokens: i32, ratio: f32) -> i32 {
 /// - [`ReasoningPath::OpenaiEffort`] → `reasoning = {effort: "<effort>"}`.
 /// - [`ReasoningPath::None`] → empty outcome (effort ignored).
 ///
+/// `<effort>` is `caps.reasoning_effort_map(model)`'s entry for the effort
+/// when there is one, else the effort name verbatim.
+///
 /// `max_tokens` and `max_completion_tokens` are the request's respective fields
 /// (OpenAI `max_tokens` / `max_completion_tokens`). `caps` is the config-driven
 /// capability resolver.
@@ -173,7 +189,7 @@ pub fn build_reasoning_config(
             );
             fields.insert(
                 "output_config".to_string(),
-                json!({ "effort": effort_str(reasoning_effort) }),
+                json!({ "effort": wire_effort(model, reasoning_effort, caps) }),
             );
             ReasoningOutcome {
                 additional_model_request_fields: fields,
@@ -224,7 +240,7 @@ pub fn build_reasoning_config(
             let mut fields = Map::new();
             fields.insert(
                 "reasoning_config".to_string(),
-                Value::String(effort_str(reasoning_effort).to_string()),
+                Value::String(wire_effort(model, reasoning_effort, caps)),
             );
             ReasoningOutcome {
                 additional_model_request_fields: fields,
@@ -236,7 +252,7 @@ pub fn build_reasoning_config(
             let mut fields = Map::new();
             fields.insert(
                 "reasoning".to_string(),
-                json!({ "effort": effort_str(reasoning_effort) }),
+                json!({ "effort": wire_effort(model, reasoning_effort, caps) }),
             );
             ReasoningOutcome {
                 additional_model_request_fields: fields,
