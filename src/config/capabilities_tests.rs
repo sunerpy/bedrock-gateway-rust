@@ -125,11 +125,12 @@ fn web_search_capability_parses() {
 
 #[test]
 fn web_search_flag_is_on_the_verified_entries_only() {
-    // Flags are a union over every matching entry, and `claude-sonnet-5` is a
-    // substring of `claude-sonnet-5-5`: a flag on a 5 entry would reach 5 and
-    // 5.5 alike. Carrying it on the 5.5 entries keeps it off Sonnet/Opus 5.
-    // The open-weight entries carry it after the live check of 2026-12-01;
-    // MiniMax M2.x does not (it searched until the per-answer limit).
+    // Flags are a union over every matching entry. A family pattern carries the
+    // flag only where every catalog member passed the live web search survey of
+    // 2026-12-01 (Claude, Qwen3, Grok 4, GLM, Kimi K3, DeepSeek V3); elsewhere
+    // the flag sits on the passing models alone, so Nova 1, GPT-6 Luna,
+    // Magistral, Voxtral, Pixtral, Nemotron Super 3 and Nano 9B, and MiniMax
+    // M2 / M2.5 stay off.
     let cfg = load_project_config();
     let mut flagged: Vec<&str> = cfg
         .models
@@ -141,13 +142,59 @@ fn web_search_flag_is_on_the_verified_entries_only() {
     assert_eq!(
         flagged,
         vec![
+            "amazon.nova-2-lite",
+            "anthropic.claude",
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "deepseek.v3",
+            "minimax.minimax-m2.1",
+            "mistral.devstral-2",
+            "mistral.ministral-3",
+            "mistral.mistral-large-3",
             "moonshotai.kimi-k3",
+            "nvidia.nemotron-nano-12b",
+            "nvidia.nemotron-nano-3-30b",
+            "openai.gpt-6-astra",
+            "openai.gpt-6-sol",
+            "openai.gpt-6.1-sol",
+            "openai.gpt-6.1-terra",
+            "openai.gpt-6.2-astra",
+            "openai.gpt-6.2-sol",
+            "qwen.qwen3",
+            "xai.grok-4",
             "zai.glm",
         ]
     );
+}
+
+#[test]
+fn web_search_only_entries_carry_no_params_and_sit_last() {
+    // An entry that exists only to add the web_search flag (no params) must not
+    // change any model's params: params come from the FIRST substring match, so
+    // it sits after every entry that has params.
+    let cfg = load_project_config();
+    let flag_only: Vec<usize> = cfg
+        .models
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.capabilities == vec![Capability::WebSearch] && e.params == ModelParams::default()
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!flag_only.is_empty());
+    let last_with_params = cfg
+        .models
+        .iter()
+        .rposition(|e| e.params != ModelParams::default())
+        .expect("entries with params exist");
+    for i in flag_only {
+        assert!(
+            i > last_with_params,
+            "{} sits before an entry with params",
+            cfg.models[i].match_pattern
+        );
+    }
 }
 
 #[test]
@@ -585,13 +632,18 @@ fn claude_5_5_entries_are_declared_before_their_5_parents() {
 }
 
 #[test]
-fn claude_catch_all_grants_only_signed_reasoning_replay() {
+fn claude_catch_all_grants_only_family_wide_flags() {
     // Flags are a union over every matching entry, so anything on the
     // catch-all reaches every Claude id, including ones AWS rejects a flag
-    // for. The one flag it carries must hold for all of them.
+    // for. The flags it carries must hold for all of them: signed and redacted
+    // thinking is Claude's own format, and every Claude id in the us-east-2
+    // catalog ran the gateway's web search loop (live 2026-12-01).
     let cfg = load_project_config();
     let entry = cfg.entry_for_match("anthropic.claude").unwrap();
-    assert_eq!(entry.capabilities, vec![Capability::SignedReasoningReplay]);
+    assert_eq!(
+        entry.capabilities,
+        vec![Capability::SignedReasoningReplay, Capability::WebSearch]
+    );
     assert_eq!(entry.params.cache_min_tokens, Some(4096));
 }
 
@@ -606,8 +658,9 @@ fn signed_reasoning_replay_is_on_the_claude_catch_all_and_the_gpt_6_family_entry
         .collect();
     assert_eq!(flagged, vec!["anthropic.claude", "openai.gpt-6"]);
 
-    // The family entry has no params and follows every specific GPT-6 entry:
-    // params come from the FIRST substring match, so those keep theirs.
+    // The family entry has no params and follows every specific GPT-6 entry
+    // with params: params come from the FIRST substring match, so those keep
+    // theirs. Flag-only GPT-6.2 entries (no params) may sit anywhere after it.
     let family = cfg.entry_for_match("openai.gpt-6").unwrap();
     assert_eq!(family.capabilities, vec![Capability::SignedReasoningReplay]);
     assert_eq!(family.params, ModelParams::default());
@@ -620,7 +673,11 @@ fn signed_reasoning_replay_is_on_the_claude_catch_all_and_the_gpt_6_family_entry
         .models
         .iter()
         .enumerate()
-        .filter(|(at, e)| *at != family_at && e.match_pattern.starts_with("openai.gpt-6"))
+        .filter(|(at, e)| {
+            *at != family_at
+                && e.match_pattern.starts_with("openai.gpt-6")
+                && e.params != ModelParams::default()
+        })
         .map(|(at, e)| (at, e.match_pattern.as_str()))
         .collect();
     assert_eq!(specific.len(), 5, "{specific:?}");
@@ -642,10 +699,14 @@ fn gpt_6_family_entries_and_aliases() {
             .entry_for_match(canonical)
             .unwrap_or_else(|| panic!("{canonical} entry must exist"));
         let caps: HashSet<Capability> = entry.capabilities.iter().copied().collect();
-        let expected: HashSet<Capability> =
+        let mut expected: HashSet<Capability> =
             [Capability::DropSamplingParams, Capability::OpenaiTextFormat]
                 .into_iter()
                 .collect();
+        // Luna kept searching without answering in the 2026-12-01 survey.
+        if canonical != "openai.gpt-6-luna" {
+            expected.insert(Capability::WebSearch);
+        }
         assert_eq!(caps, expected, "{canonical}");
         assert_eq!(
             entry.params.reasoning_path,
@@ -754,10 +815,13 @@ fn claude_fable_5_2_and_gpt_6_1_terra_entries() {
 
     let terra = cfg.entry_for_match("openai.gpt-6.1-terra").unwrap();
     let caps: HashSet<Capability> = terra.capabilities.iter().copied().collect();
-    let expected: HashSet<Capability> =
-        [Capability::DropSamplingParams, Capability::OpenaiTextFormat]
-            .into_iter()
-            .collect();
+    let expected: HashSet<Capability> = [
+        Capability::DropSamplingParams,
+        Capability::OpenaiTextFormat,
+        Capability::WebSearch,
+    ]
+    .into_iter()
+    .collect();
     assert_eq!(caps, expected);
     assert_eq!(
         terra.params.reasoning_path,

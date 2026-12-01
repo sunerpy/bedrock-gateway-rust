@@ -711,22 +711,24 @@ fn claude_5_5_entries_win_params_over_their_5_parents() {
 }
 
 #[test]
-fn web_search_reaches_the_5_5_models_and_not_their_5_parents() {
-    // The union over matching entries must not carry the 5.5-only flag to
-    // Sonnet 5 / Opus 5, whose ids are substrings of the 5.5 ids.
+fn web_search_reaches_every_claude_id_through_the_catch_all() {
+    // The flag sits on the `anthropic.claude` catch-all, so every Claude id
+    // gets it through the union over matching entries, listed or not, while
+    // an id outside the Claude family does not.
     let c = caps();
-    for model in [FULL_SONNET_5_5, FULL_OPUS_5_5, "claude-sonnet-5-5"] {
-        assert!(c.has(model, Capability::WebSearch), "{model}");
-    }
     for model in [
+        FULL_SONNET_5_5,
+        FULL_OPUS_5_5,
+        "claude-sonnet-5-5",
         FULL_OPUS_5,
         "global.anthropic.claude-sonnet-5",
         "us.anthropic.claude-haiku-5-5",
         FULL_FABLE_5_1,
-        FULL_NOVA,
+        "global.anthropic.claude-sonnet-9-unlisted",
     ] {
-        assert!(!c.has(model, Capability::WebSearch), "{model}");
+        assert!(c.has(model, Capability::WebSearch), "{model}");
     }
+    assert!(!c.has("acme.unlisted-model-v1:0", Capability::WebSearch));
 }
 
 #[test]
@@ -981,16 +983,64 @@ fn trailing_text_artifacts_come_from_the_first_matching_entry() {
     }
 }
 
-/// Web search runs for the open-weight models checked live on 2026-12-01 and
-/// for every id that resolves to their entries, and stays off MiniMax and on
-/// Claude Sonnet 5.
+/// Web search runs on the catalog ids that passed the live survey of
+/// 2026-12-01 (us-east-2, the gateway's own loop with AgentCore Web Search, or
+/// direct Converse with the gateway's tool for Claude and GPT-6), in both their
+/// bare and cross-region forms, and stays off the ones that never searched,
+/// searched without answering, or cannot run tools on ConverseStream.
 #[test]
-fn web_search_capability_covers_the_verified_open_weight_models() {
+fn web_search_capability_matches_the_live_survey() {
     let caps = ConfigModelCapabilities::new(
         crate::config::ModelCapabilityConfig::load("config/models.toml")
             .expect("config/models.toml loads"),
     );
     for id in [
+        // Claude
+        "global.anthropic.claude-sonnet-5-5",
+        "global.anthropic.claude-opus-5-5",
+        "global.anthropic.claude-sonnet-5",
+        "us.anthropic.claude-opus-5",
+        "global.anthropic.claude-haiku-5-5",
+        "global.anthropic.claude-fable-5",
+        "us.anthropic.claude-fable-5-1",
+        "global.anthropic.claude-fable-5-2",
+        "global.anthropic.claude-opus-4-8",
+        "us.anthropic.claude-opus-4-7",
+        "global.anthropic.claude-opus-4-6-v1",
+        "global.anthropic.claude-opus-4-5-20251101-v1:0",
+        "global.anthropic.claude-sonnet-4-6",
+        "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+        // GPT-6 on Converse
+        "global.openai.gpt-6-sol",
+        "us.openai.gpt-6-astra",
+        "global.openai.gpt-6.1-sol",
+        "global.openai.gpt-6.1-terra",
+        "global.openai.gpt-6.2-sol",
+        "us.openai.gpt-6.2-astra",
+        // Nova 2 Lite
+        "global.amazon.nova-2-lite-v1:0",
+        "us.amazon.nova-2-lite-v1:0",
+        // Qwen3
+        "qwen.qwen3-235b-a22b-2507-v1:0",
+        "qwen.qwen3-32b-v1:0",
+        "qwen.qwen3-coder-30b-a3b-v1:0",
+        "qwen.qwen3-coder-480b-a35b-v1:0",
+        "qwen.qwen3-next-80b-a3b",
+        "qwen.qwen3-vl-235b-a22b",
+        // Mistral
+        "mistral.mistral-large-3-675b-instruct",
+        "mistral.devstral-2-123b",
+        "mistral.ministral-3-3b-instruct",
+        "mistral.ministral-3-8b-instruct",
+        "mistral.ministral-3-14b-instruct",
+        // Grok, Nemotron, MiniMax
+        "global.xai.grok-4.6",
+        "us.xai.grok-4.7",
+        "nvidia.nemotron-nano-3-30b",
+        "nvidia.nemotron-nano-12b-v2",
+        "minimax.minimax-m2.1",
+        // GLM, Kimi K3, DeepSeek V3
         "zai.glm-5",
         "zai.glm-4.7",
         "zai.glm-4.7-flash",
@@ -998,16 +1048,46 @@ fn web_search_capability_covers_the_verified_open_weight_models() {
         "us.moonshotai.kimi-k3.1",
         "deepseek.v3.2",
         "deepseek.v3-v1:0",
-        "global.anthropic.claude-sonnet-5-5",
     ] {
-        assert!(caps.has(id, Capability::WebSearch), "{id}");
+        assert!(caps.has(id, Capability::WebSearch), "{id} should search");
     }
     for id in [
-        "minimax.minimax-m2.5",
-        "global.anthropic.claude-sonnet-5",
-        "qwen.qwen3-32b-v1:0",
+        // never called the tool
+        "google.gemma-3-4b-it",
+        "google.gemma-3-12b-it",
+        "google.gemma-3-27b-it",
+        "mistral.magistral-small-2509",
+        "moonshot.kimi-k2-thinking",
+        // searched, but the answer carries a visible <thinking> block (Nova 1)
+        // or the next turn is nonsense (Voxtral)
+        "us.amazon.nova-micro-v1:0",
+        "amazon.nova-lite-v1:0",
+        "us.amazon.nova-pro-v1:0",
+        "mistral.voxtral-mini-3b-2507",
+        "mistral.voxtral-small-24b-2507",
+        // searched without a reliable answer
         "moonshotai.kimi-k2.5",
+        "minimax.minimax-m2",
+        "minimax.minimax-m2.5",
+        "global.openai.gpt-6-luna",
+        "nvidia.nemotron-super-3-120b",
+        "nvidia.nemotron-nano-9b-v2",
+        // no tool use on ConverseStream, or no tool use at all
+        "us.deepseek.r1-v1:0",
+        "us.meta.llama3-3-70b-instruct-v1:0",
+        "us.meta.llama4-maverick-17b-instruct-v1:0",
+        "us.mistral.pixtral-large-2502-v1:0",
+        "us.writer.palmyra-x4-v1:0",
+        "us.writer.palmyra-x5-v1:0",
+        "writer.palmyra-vision-7b",
+        "global.twelvelabs.pegasus-1-5-v1:0",
+        // mantle-backed (Bedrock's own web search, not the gateway's)
+        "openai.gpt-5.5",
+        "openai.gpt-oss-120b-1:0",
     ] {
-        assert!(!caps.has(id, Capability::WebSearch), "{id}");
+        assert!(
+            !caps.has(id, Capability::WebSearch),
+            "{id} should not search"
+        );
     }
 }

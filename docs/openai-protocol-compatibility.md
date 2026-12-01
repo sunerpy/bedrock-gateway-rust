@@ -320,8 +320,11 @@ Mantle-backed models ignore the header.
 
 **Declaration and execution.** A request *declares* the synthetic tool when the
 header is `on`, a backend is configured and the model has the `web_search`
-capability (`config/models.toml`: Claude Sonnet 5.5 and Opus 5.5, GLM, Kimi
-K3 and K3.1, DeepSeek V3.1 and V3.2), or when its
+capability (`config/models.toml`: every Claude, Qwen3 and Grok 4 model, Nova 2
+Lite, GLM, Kimi K3 and K3.1, DeepSeek V3.1 and V3.2, GPT-6 Sol, Astra, 6.1 and
+6.2 but not Luna, Mistral Large 3, Devstral 2 and Ministral 3, Nemotron Nano 3
+30B and Nano 12B, and MiniMax M2.1; the live survey behind the list and the
+models that stay off are in the flag-only section at the end of that file), or when its
 history carries the gateway's web search marks. It *executes* searches only in
 the first case. A marked history keeps the tool declared with the header `off`
 or absent (calls answer `disabled_for_this_message`) and with the backend off or
