@@ -86,6 +86,13 @@ pub enum Capability {
     /// fields, so the model can call the tool. Requests without such a tool
     /// keep the requested effort.
     NoReasoningWithTools,
+    /// This model accepts signed reasoning in a replayed assistant turn: a
+    /// `reasoningText` block with its `signature`, and a `redactedContent`
+    /// block. The gateway replays those blocks (Responses reasoning envelopes,
+    /// Chat reasoning capsules) only to a model with this flag; other Converse
+    /// models answer 400 to either field, so a conversation that moves to one
+    /// of them from Claude drops the blocks and keeps the rest of the turn.
+    SignedReasoningReplay,
 }
 
 /// The strategy used to express reasoning/extended-thinking to Bedrock.

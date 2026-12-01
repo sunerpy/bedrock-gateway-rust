@@ -1235,6 +1235,8 @@ fn assembled_snapshot(a: &AssembledConverse) -> Value {
 /// declared) and assembles exactly what the previous code assembled: the
 /// Converse slots, the tool registry and the InvokeModel body bytes recorded
 /// from it (`tests/golden/fixtures/responses_web_search/undeclared-expected.json`).
+/// The Nova case is recorded without Claude's signed thinking, which Nova
+/// (no `signed_reasoning_replay`) no longer gets.
 #[tokio::test]
 async fn undeclared_requests_keep_todays_bytes() {
     use crate::domain::WebSearchHeader;
@@ -1323,4 +1325,66 @@ async fn undeclared_requests_keep_todays_bytes() {
         }
     }
     assert_eq!(compared, 20);
+}
+
+/// `assemble` reads the model's `signed_reasoning_replay`: Claude's replayed
+/// thinking reaches a Claude call and is dropped from a GLM call, whose
+/// messages are those of the same history without the reasoning item.
+#[tokio::test]
+async fn assemble_replays_signed_reasoning_only_to_a_model_that_accepts_it() {
+    use crate::bedrock::responses_translate::encode_reasoning_envelope;
+
+    let provider = tool_search_provider().await;
+    let envelope = encode_reasoning_envelope(&[json!({
+        "reasoningContent": {
+            "reasoningText": { "text": "look it up", "signature": "sig-claude" }
+        }
+    })])
+    .unwrap();
+    let request = |with_reasoning: bool| -> ResponsesRequest {
+        let mut input = vec![json!({ "type": "message", "role": "user", "content": "q" })];
+        if with_reasoning {
+            input.push(json!({ "type": "reasoning", "id": "rs_1", "encrypted_content": envelope }));
+        }
+        input.push(json!({ "type": "message", "role": "assistant",
+                           "content": [{ "type": "output_text", "text": "a" }] }));
+        input.push(json!({ "type": "message", "role": "user", "content": "next" }));
+        serde_json::from_value(json!({ "model": "m", "input": input })).unwrap()
+    };
+
+    for tool_search in [false, true] {
+        let claude = provider
+            .assemble(
+                &request(true),
+                TOOL_SEARCH_MODEL,
+                "req-test",
+                false,
+                tool_search,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            claude.messages[1]["content"][0]["reasoningContent"]["reasoningText"]["signature"],
+            "sig-claude",
+            "tool_search={tool_search}"
+        );
+
+        let glm = provider
+            .assemble(&request(true), "zai.glm-5", "req-test", false, tool_search)
+            .await
+            .unwrap();
+        let glm_without = provider
+            .assemble(&request(false), "zai.glm-5", "req-test", false, tool_search)
+            .await
+            .unwrap();
+        assert!(
+            !glm.messages.to_string().contains("reasoningContent"),
+            "tool_search={tool_search}: {}",
+            glm.messages
+        );
+        assert_eq!(
+            glm.messages, glm_without.messages,
+            "tool_search={tool_search}"
+        );
+    }
 }

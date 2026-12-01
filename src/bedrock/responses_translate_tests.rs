@@ -579,6 +579,144 @@ async fn replayed_image_generation_call_is_skipped() {
     assert_eq!(roles(&out), ["user", "assistant", "user"]);
 }
 
+// -- A conversation that moves from Claude to another Converse model -------
+
+/// Claude's turns of a conversation that then continues on another model:
+/// signed thinking before a tool call, redacted thinking before the answer.
+fn claude_turns_then_user(next: &str) -> Value {
+    let signed = encode_reasoning_envelope(&[json!({
+        "reasoningContent": {
+            "reasoningText": { "text": "read a.rs first", "signature": "sig-claude" }
+        }
+    })])
+    .expect("signed envelope");
+    let redacted = encode_reasoning_envelope(&[json!({
+        "reasoningContent": { "redactedContent": "b3BhcXVl" }
+    })])
+    .expect("redacted envelope");
+    json!([
+        { "type": "message", "role": "user", "content": "Find the bug in a.rs." },
+        { "type": "reasoning", "id": "rs_claude_1", "encrypted_content": signed },
+        { "type": "message", "role": "assistant", "content": [
+            { "type": "output_text", "text": "Reading a.rs." }
+        ]},
+        { "type": "function_call", "call_id": "tooluse_1", "name": "read_file",
+          "arguments": "{\"path\":\"a.rs\"}" },
+        { "type": "function_call_output", "call_id": "tooluse_1", "output": "panic!()" },
+        { "type": "reasoning", "id": "rs_claude_2", "encrypted_content": redacted },
+        { "type": "message", "role": "assistant", "content": [
+            { "type": "output_text", "text": "main panics." }
+        ]},
+        { "type": "message", "role": "user", "content": next }
+    ])
+}
+
+/// Converse answers 400 to a replayed `reasoningText.signature` or
+/// `redactedContent` on GLM and DeepSeek (live 2026-12-01). On a model
+/// without `signed_reasoning_replay` the gateway's reasoning items therefore
+/// translate as if they were absent, while their text and tool calls stay,
+/// on both lanes.
+#[tokio::test]
+async fn claude_reasoning_is_dropped_for_a_model_without_signed_reasoning_replay() {
+    let input = claude_turns_then_user("Fix it.");
+    let with = req_from(json!({ "model": "m", "input": input }));
+    let without = req_from(json!({
+        "model": "m",
+        "input": input_without(&input, |item| item["type"] == "reasoning")
+    }));
+    let c = caps();
+    let r = resolver(true);
+
+    for model in ["zai.glm-5", "deepseek.v3.2"] {
+        for tool_search in [false, true] {
+            let out = to_responses_converse_input_with(&with, model, &r, &c, tool_search)
+                .await
+                .unwrap_or_else(|e| panic!("{model} tool_search={tool_search}: {e:?}"));
+            let expected = to_responses_converse_input_with(&without, model, &r, &c, tool_search)
+                .await
+                .expect("parse without the reasoning items");
+
+            assert_eq!(out, expected, "{model} tool_search={tool_search}");
+            assert!(
+                !out.messages.to_string().contains("reasoningContent"),
+                "{model}: {}",
+                out.messages
+            );
+            assert_eq!(
+                roles(&out),
+                [
+                    "user",
+                    "assistant",
+                    "assistant",
+                    "user",
+                    "assistant",
+                    "user"
+                ],
+                "{model}"
+            );
+            assert_eq!(
+                out.messages[2]["content"],
+                json!([{ "toolUse": {
+                    "toolUseId": "tooluse_1", "name": "read_file", "input": { "path": "a.rs" }
+                }}]),
+                "{model}"
+            );
+        }
+    }
+}
+
+/// A model with `signed_reasoning_replay` keeps today's replay: every signed
+/// and redacted block, each reasoning item opening an assistant message.
+#[tokio::test]
+async fn claude_reasoning_replays_to_a_model_with_signed_reasoning_replay() {
+    let req = req_from(json!({ "model": "m", "input": claude_turns_then_user("Fix it.") }));
+    let c = caps();
+    let r = resolver(true);
+    let expected = json!([
+        { "role": "user", "content": [{ "text": "Find the bug in a.rs." }] },
+        { "role": "assistant", "content": [
+            { "reasoningContent": {
+                "reasoningText": { "text": "read a.rs first", "signature": "sig-claude" }
+            }},
+            { "text": "Reading a.rs." },
+            { "toolUse": {
+                "toolUseId": "tooluse_1", "name": "read_file", "input": { "path": "a.rs" }
+            }}
+        ]},
+        { "role": "user", "content": [{ "toolResult": {
+            "toolUseId": "tooluse_1", "content": [{ "text": "panic!()" }]
+        }}]},
+        { "role": "assistant", "content": [
+            { "reasoningContent": { "redactedContent": "b3BhcXVl" } },
+            { "text": "main panics." }
+        ]},
+        { "role": "user", "content": [{ "text": "Fix it." }] }
+    ]);
+
+    for model in [
+        "global.anthropic.claude-sonnet-5-5",
+        "anthropic.claude-3-sonnet-v1:0",
+        "global.openai.gpt-6.1-sol",
+    ] {
+        for tool_search in [false, true] {
+            let out = to_responses_converse_input_with(&req, model, &r, &c, tool_search)
+                .await
+                .unwrap_or_else(|e| panic!("{model} tool_search={tool_search}: {e:?}"));
+            assert_eq!(out.messages, expected, "{model} tool_search={tool_search}");
+            let opts = TranslateOptions {
+                tool_search,
+                ..TranslateOptions::default()
+            };
+            let parsed = parse_responses_input(&req, model, &r, opts).await.unwrap();
+            assert_eq!(
+                finish_messages(&parsed, model, &c),
+                expected,
+                "{model}: the default options are today's replay"
+            );
+        }
+    }
+}
+
 // -- Test 2: instructions present → a Bedrock system block ----------------
 
 #[tokio::test]
@@ -1826,6 +1964,7 @@ async fn parse_with(req: &ResponsesRequest, opts: TranslateOptions) -> Result<Va
 const DECLARED: TranslateOptions = TranslateOptions {
     tool_search: false,
     web_search: true,
+    drop_signed_reasoning: false,
 };
 
 /// The envelope of an undeclared request is today's string: same payload
@@ -2157,6 +2296,98 @@ async fn search_step_replays_as_one_assistant_message() {
     );
 }
 
+/// A searched conversation that moves to a model without
+/// `signed_reasoning_replay`: the marks still declare the tool, the signed
+/// and redacted thinking goes, and the carrier's calls and results replay
+/// (they are not reasoning).
+#[tokio::test]
+async fn carriers_replay_without_signed_thinking_when_the_model_rejects_it() {
+    let thinking =
+        encode_reasoning_envelope_with(&[signed("search first", "sig-0")], Some(WEB_SEARCH_MARK))
+            .unwrap();
+    let redacted = encode_reasoning_envelope_with(
+        &[json!({ "reasoningContent": { "redactedContent": "cmVkYWN0ZWQ=" } })],
+        Some(WEB_SEARCH_MARK),
+    )
+    .unwrap();
+    let carrier = encode_web_search_carrier(
+        &[ws_call("toolu_a", "one")],
+        &[ws_result("toolu_a", "{\"r\":1}")],
+        1,
+    );
+    let model = "zai.glm-5";
+    let req = req_from(json!({
+        "model": model,
+        "input": [
+            { "type": "message", "role": "user", "content": "q" },
+            reasoning_item("rs_S", &thinking),
+            { "type": "message", "id": "msg_S", "role": "assistant",
+              "content": [{ "type": "output_text", "text": "Searching." }] },
+            { "type": "web_search_call", "id": "ws_bgw_toolu_a", "status": "completed",
+              "action": { "type": "search", "query": "one", "queries": ["one"] } },
+            reasoning_item("rs_S_ws0", &carrier),
+            reasoning_item("rs_A", &redacted),
+            { "type": "message", "id": "msg_A", "role": "assistant",
+              "content": [{ "type": "output_text", "text": "Answer." }] },
+            { "type": "message", "role": "user", "content": "next" }
+        ]
+    }));
+    let scan = scan_web_search_history(&req).unwrap();
+    assert!(scan.marked, "the marks still declare the tool");
+    async fn finish(req: &ResponsesRequest, model: &str, opts: TranslateOptions) -> Value {
+        let parsed = parse_responses_input(req, model, &resolver(false), opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            parsed.carrier_ids,
+            ["toolu_a".to_string()].into_iter().collect::<HashSet<_>>()
+        );
+        finish_messages(&parsed, model, &caps())
+    }
+
+    let dropped = finish(
+        &req,
+        model,
+        TranslateOptions {
+            drop_signed_reasoning: true,
+            ..DECLARED
+        },
+    )
+    .await;
+    assert_eq!(
+        dropped,
+        json!([
+            { "role": "user", "content": [{ "text": "q" }] },
+            { "role": "assistant", "content": [{ "text": "Searching." }] },
+            { "role": "assistant", "content": [ws_call("toolu_a", "one")] },
+            { "role": "user", "content": [ws_result("toolu_a", "{\"r\":1}")] },
+            { "role": "assistant", "content": [{ "text": "Answer." }] },
+            { "role": "user", "content": [{ "text": "next" }] }
+        ])
+    );
+
+    // Without the switch (a model with the flag), the same history replays
+    // its thinking as it always has.
+    let kept = finish(&req, model, DECLARED).await;
+    assert_eq!(
+        kept,
+        json!([
+            { "role": "user", "content": [{ "text": "q" }] },
+            { "role": "assistant", "content": [
+                signed("search first", "sig-0"),
+                { "text": "Searching." },
+                ws_call("toolu_a", "one")
+            ] },
+            { "role": "user", "content": [ws_result("toolu_a", "{\"r\":1}")] },
+            { "role": "assistant", "content": [
+                { "reasoningContent": { "redactedContent": "cmVkYWN0ZWQ=" } },
+                { "text": "Answer." }
+            ] },
+            { "role": "user", "content": [{ "text": "next" }] }
+        ])
+    );
+}
+
 /// A mixed step: the carrier's results come first in the input, the client's
 /// result after them, and the user message is put in the assistant message's
 /// call order (client call first).
@@ -2342,6 +2573,7 @@ async fn parse_then_finish_equals_existing_translation() {
             let opts = TranslateOptions {
                 tool_search,
                 web_search: false,
+                drop_signed_reasoning: false,
             };
             let parsed = parse_responses_input(&req, WS_MODEL, &r, opts)
                 .await

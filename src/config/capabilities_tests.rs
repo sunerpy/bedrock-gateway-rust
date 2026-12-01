@@ -574,13 +574,48 @@ fn claude_5_5_entries_are_declared_before_their_5_parents() {
 }
 
 #[test]
-fn claude_catch_all_grants_no_capability_flags() {
+fn claude_catch_all_grants_only_signed_reasoning_replay() {
     // Flags are a union over every matching entry, so anything on the
-    // catch-all would reach every Claude id, including ones AWS rejects it for.
+    // catch-all reaches every Claude id, including ones AWS rejects a flag
+    // for. The one flag it carries must hold for all of them.
     let cfg = load_project_config();
     let entry = cfg.entry_for_match("anthropic.claude").unwrap();
-    assert!(entry.capabilities.is_empty());
+    assert_eq!(entry.capabilities, vec![Capability::SignedReasoningReplay]);
     assert_eq!(entry.params.cache_min_tokens, Some(4096));
+}
+
+#[test]
+fn signed_reasoning_replay_is_on_the_claude_catch_all_and_the_gpt_6_family_entry() {
+    let cfg = load_project_config();
+    let flagged: Vec<&str> = cfg
+        .models
+        .iter()
+        .filter(|e| e.has_capability(Capability::SignedReasoningReplay))
+        .map(|e| e.match_pattern.as_str())
+        .collect();
+    assert_eq!(flagged, vec!["anthropic.claude", "openai.gpt-6"]);
+
+    // The family entry has no params and follows every specific GPT-6 entry:
+    // params come from the FIRST substring match, so those keep theirs.
+    let family = cfg.entry_for_match("openai.gpt-6").unwrap();
+    assert_eq!(family.capabilities, vec![Capability::SignedReasoningReplay]);
+    assert_eq!(family.params, ModelParams::default());
+    let family_at = cfg
+        .models
+        .iter()
+        .position(|e| e.match_pattern == "openai.gpt-6")
+        .unwrap();
+    let specific: Vec<(usize, &str)> = cfg
+        .models
+        .iter()
+        .enumerate()
+        .filter(|(at, e)| *at != family_at && e.match_pattern.starts_with("openai.gpt-6"))
+        .map(|(at, e)| (at, e.match_pattern.as_str()))
+        .collect();
+    assert_eq!(specific.len(), 5, "{specific:?}");
+    for (at, pattern) in specific {
+        assert!(at < family_at, "{pattern} must precede openai.gpt-6");
+    }
 }
 
 #[test]

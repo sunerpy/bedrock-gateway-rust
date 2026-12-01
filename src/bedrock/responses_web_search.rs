@@ -68,7 +68,7 @@ use crate::bedrock::web_search::{
     web_search_call_id, CitationSources, Source, WebSearchErrorCode,
 };
 use crate::domain::{
-    NormalizedResponsesRequest, ResponsesStream, WebSearchHeader, WebSearchStatus,
+    Capability, NormalizedResponsesRequest, ResponsesStream, WebSearchHeader, WebSearchStatus,
 };
 use crate::error::{responses_error, AppError};
 use crate::openai::responses_schema::{
@@ -452,6 +452,10 @@ impl Ctx<'_> {
         TranslateOptions {
             tool_search: self.lane == Lane::ToolSearch,
             web_search: true,
+            drop_signed_reasoning: !self
+                .provider
+                .caps()
+                .has(self.resolved, Capability::SignedReasoningReplay),
         }
     }
 

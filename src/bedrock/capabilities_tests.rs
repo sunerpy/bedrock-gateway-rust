@@ -815,6 +815,34 @@ fn gpt_6_aliases_target_global_profiles_and_resolve_converse_capabilities() {
 }
 
 #[test]
+fn signed_reasoning_replay_reaches_claude_and_gpt_6_only() {
+    // Live 2026-12-01 (Converse, `zai.glm-5` and `deepseek.v3.2`): a replayed
+    // `reasoningText.signature` or `redactedContent` is a 400 there. Claude and
+    // GPT-6 on Converse return those blocks and get them back.
+    let c = caps();
+    for model in [
+        "global.anthropic.claude-sonnet-5-5",
+        "us.anthropic.claude-opus-4-6-v1",
+        // An unlisted Claude id gets it from the family catch-all.
+        "anthropic.claude-3-haiku-20240307-v1:0",
+        "global.openai.gpt-6.1-sol",
+        "global.openai.gpt-6-astra",
+        "gpt-6.1-sol",
+    ] {
+        assert!(c.has(model, Capability::SignedReasoningReplay), "{model}");
+    }
+    for model in [
+        "zai.glm-5",
+        "deepseek.v3.2",
+        "qwen.qwen3-32b-v1:0",
+        "us.amazon.nova-pro-v1:0",
+        "moonshotai.kimi-k2.5",
+    ] {
+        assert!(!c.has(model, Capability::SignedReasoningReplay), "{model}");
+    }
+}
+
+#[test]
 fn alias_target_never_consults_the_profile_map() {
     let c = ConfigModelCapabilities::with_profiles(
         ModelCapabilityConfig::default(),

@@ -375,6 +375,19 @@ fn decode_continuation_capsule(
     decode_capsule(candidate, &runtime.keyring)
 }
 
+/// Whether a Converse reasoning block (the value of `reasoningContent`) is
+/// signed: a `reasoningText` with a `signature`, or `redactedContent`. Only a
+/// model with [`Capability::SignedReasoningReplay`] takes either back in a
+/// replayed assistant turn; Converse answers 400 to both fields on the
+/// others. Unsigned `reasoningText` is not signed.
+pub(crate) fn is_signed_reasoning_block(reasoning: &Value) -> bool {
+    reasoning.get("redactedContent").is_some()
+        || reasoning
+            .get("reasoningText")
+            .and_then(|text| text.get("signature"))
+            .is_some()
+}
+
 /// Remove the gateway's own `<think>…</think>` rendering from a replayed
 /// assistant turn when it is there, and leave the content alone when it is not.
 ///
@@ -383,8 +396,9 @@ fn decode_continuation_capsule(
 /// string (Option B), so clients that render reasoning separately strip it as
 /// ordinary text, and the streaming renderer emits one `<think>` block per
 /// signed reasoning block while the prefix built here concatenates them all.
-/// Rejecting a mismatch proves nothing about authenticity — the caller prepends
-/// the capsule's signed blocks either way and Bedrock validates the signature.
+/// Rejecting a mismatch proves nothing about authenticity — the caller
+/// prepends the capsule's signed blocks either way (when the model takes
+/// them) and Bedrock validates the signature.
 fn strip_replayed_reasoning(
     content: &Option<ContentInput>,
     reasoning_blocks: &[Value],
@@ -433,12 +447,19 @@ fn strip_replayed_reasoning(
 /// parts; assistant → text parts + `toolUse` blocks; tool → a user turn with a
 /// single `toolResult` block. System/developer messages are skipped (handled by
 /// [`parse_system_prompts`]).
+///
+/// `replay_signed_reasoning` is the model's
+/// [`Capability::SignedReasoningReplay`]. Without it, a reasoning capsule
+/// still restores its `toolUseId` and strips its `<think>` prefix, but its
+/// signed and redacted blocks are not replayed.
 async fn build_intermediate_messages(
     req: &ChatRequest,
     resolver: &dyn ImageResolver,
     capsule: Option<&CapsuleRuntime>,
+    replay_signed_reasoning: bool,
 ) -> Result<Vec<IntermediateMessage>, AppError> {
     let mut out: Vec<IntermediateMessage> = Vec::new();
+    let mut dropped_blocks: usize = 0;
     for message in &req.messages {
         match message {
             Message::User { content, .. } => {
@@ -501,9 +522,16 @@ async fn build_intermediate_messages(
                 }
 
                 let replayed_content = if let Some(reasoning_blocks) = shared_reasoning {
+                    // The `<think>` prefix renders every decoded block, so it
+                    // is stripped whether or not the blocks replay.
                     let stripped_content = strip_replayed_reasoning(content, &reasoning_blocks);
+                    let (replayed, dropped): (Vec<Value>, Vec<Value>) =
+                        reasoning_blocks.into_iter().partition(|block| {
+                            replay_signed_reasoning || !is_signed_reasoning_block(block)
+                        });
+                    dropped_blocks += dropped.len();
                     assistant_content.extend(
-                        reasoning_blocks
+                        replayed
                             .into_iter()
                             .map(|block| json!({"reasoningContent": block})),
                     );
@@ -550,6 +578,13 @@ async fn build_intermediate_messages(
             // System / developer handled by parse_system_prompts.
             Message::System { .. } | Message::Developer { .. } => continue,
         }
+    }
+    if dropped_blocks > 0 {
+        tracing::debug!(
+            model = %req.model,
+            dropped_blocks,
+            "replayed signed reasoning dropped: the model does not accept it"
+        );
     }
     Ok(out)
 }
@@ -664,7 +699,9 @@ fn reframe_messages(
 ///
 /// Ports `_parse_messages` (bedrock.py:774-1104) for the translation scope:
 /// per-message conversion + same-role reframing + `no_assistant_prefill`. See
-/// [`build_intermediate_messages`] and [`reframe_messages`].
+/// [`build_intermediate_messages`] and [`reframe_messages`]. Reasoning
+/// capsules replay their signed blocks only to a model with
+/// [`Capability::SignedReasoningReplay`].
 ///
 /// # Errors
 /// Propagates image-modality / decode / tool-argument errors.
@@ -674,7 +711,9 @@ pub async fn parse_messages(
     resolver: &dyn ImageResolver,
     capsule: Option<&CapsuleRuntime>,
 ) -> Result<Value, AppError> {
-    let intermediates = build_intermediate_messages(req, resolver, capsule).await?;
+    let replay_signed_reasoning = caps.has(&req.model, Capability::SignedReasoningReplay);
+    let intermediates =
+        build_intermediate_messages(req, resolver, capsule, replay_signed_reasoning).await?;
     Ok(reframe_messages(intermediates, req, caps))
 }
 

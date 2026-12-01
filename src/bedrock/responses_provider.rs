@@ -226,6 +226,7 @@ impl BedrockResponsesProvider {
         let opts = TranslateOptions {
             tool_search,
             web_search: false,
+            drop_signed_reasoning: !self.caps.has(resolved, Capability::SignedReasoningReplay),
         };
         let parsed =
             parse_responses_input(req, resolved, self.image_resolver.as_ref(), opts).await?;

@@ -1996,6 +1996,65 @@ async fn backend_off_with_marks_answers_unavailable() {
     assert!(!run.types().contains(&"web_search_call".to_string()));
 }
 
+/// A searched Claude conversation that continues on a model without
+/// `signed_reasoning_replay` (GLM): the marks still declare the tool, the
+/// carrier's call and result replay, and Claude's signed thinking does not.
+/// The same request on Sonnet still replays it.
+#[tokio::test]
+async fn searched_history_moves_to_a_model_without_signed_reasoning_replay() {
+    let search = golden_search();
+    let provider = provider(&search);
+    let first = normalized(request_1(false), WebSearchHeader::On);
+    let earlier = run_on(Path::Converse, &provider, &first, &golden_steps())
+        .await
+        .unwrap();
+    let follow_up = next_request(&first.request, &earlier, vec![user("Thanks. And Bedrock?")]);
+    let on = |model: &str| {
+        let mut request = follow_up.clone();
+        request.model = model.to_string();
+        normalized(request, WebSearchHeader::Absent)
+    };
+    let reply = [output(vec![say("Nothing new.")], "end_turn", (10, 2))];
+
+    let glm = on("zai.glm-5");
+    assert!(provider.web_search_plan(&glm).declared, "marks declare it");
+    for path in [Path::Converse, Path::ConverseStream] {
+        let run = run_on(path, &provider, &glm, &reply).await.unwrap();
+        let (tools, _, messages) = prefix_parts(&run.sent[0]);
+        let text = messages.to_string();
+        assert!(!text.contains("reasoningContent"), "{path:?}: {text}");
+        assert!(
+            text.contains(r#""toolUseId":"tooluse_ws_1""#),
+            "{path:?}: {text}"
+        );
+        assert_eq!(
+            strip_cache(&messages)
+                .iter()
+                .flat_map(|m| m["content"].as_array().unwrap().clone())
+                .filter(|block| block.get("toolUse").is_some() || block.get("toolResult").is_some())
+                .count(),
+            2,
+            "{path:?}: the carrier's call and its result"
+        );
+        assert!(
+            tools
+                .to_string()
+                .contains(crate::bedrock::web_search::WEB_SEARCH_TOOL_DESCRIPTION),
+            "{path:?}"
+        );
+    }
+
+    let sonnet = on(SONNET);
+    let run = run_on(Path::Converse, &provider, &sonnet, &reply)
+        .await
+        .unwrap();
+    let (_, _, messages) = prefix_parts(&run.sent[0]);
+    let text = messages.to_string();
+    for signature in ["c3luLXNpZy0w", "c3luLXNpZy0x"] {
+        assert!(text.contains(signature), "{signature}: {text}");
+    }
+}
+
 /// The first request that declares the tool drops the thinking of earlier
 /// turns (signed under a tool list without it) and keeps their text.
 #[tokio::test]
@@ -3653,6 +3712,7 @@ async fn live_l6_mixed_history_alignment() {
         TranslateOptions {
             tool_search: false,
             web_search: true,
+            drop_signed_reasoning: false,
         },
     )
     .await

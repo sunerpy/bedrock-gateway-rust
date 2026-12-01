@@ -105,6 +105,34 @@ gateway therefore drops the other provider's reasoning on both paths:
 Only reasoning that the receiving provider cannot read is dropped; the messages
 and tool calls of the other model's turns are still replayed.
 
+The same rule applies between models on Converse. Only some of them take
+signed reasoning back. On `zai.glm-5` and `deepseek.v3.2` (live, 2026-12-01)
+an assistant turn with an unsigned `reasoningContent.reasoningText` is
+accepted, but a `reasoningText` with a `signature` is rejected with HTTP 400:
+
+```
+This model doesn't support the reasoningContent.reasoningText.signature field.
+```
+
+`redactedContent` is rejected the same way. A conversation that used Claude
+with thinking and then moved to such a model would fail on every later
+request. The `signed_reasoning_replay` capability in `config/models.toml`
+names the models that take these blocks: every Claude id (through the
+`anthropic.claude` catch-all) and the GPT-6 family on Converse. For any other
+model the gateway drops them:
+
+- Responses, on Converse and the tool-search lane: the blocks of a gateway
+  envelope that carry a signature or `redactedContent` are dropped, and an
+  item left with none adds no turn, as if it were absent. Web search carriers
+  still replay their `toolUse` and `toolResult` blocks, and their marks still
+  declare the tool.
+- Chat Completions: a `brtc_v1.` capsule is still authenticated and still
+  restores the Bedrock `toolUseId`, and the matching `<think>` prefix is still
+  stripped, but the capsule's reasoning blocks are not added to the assistant
+  turn.
+
+A model with the capability gets the same request bytes as before.
+
 Chat Completions has no standard field that can carry a Bedrock reasoning
 signature through an arbitrary OpenAI client. Consequently, the gateway must
 not claim that extended-thinking tool continuation is supported on Chat. It
@@ -404,6 +432,8 @@ Tests must cover both non-streaming and streaming variants where applicable:
 | Responses unsupported tools | every hosted/unknown family is omitted while supported sibling tools remain |
 | Responses reasoning | encrypted envelope round trip, malformed-envelope rejection, and provider signature replay |
 | Responses reasoning from another provider | Converse and tool-search lanes skip reasoning without the gateway envelope (OpenAI ciphertext or none) and still reject a malformed envelope; mantle drops gateway-envelope reasoning from `input`, forwards a body without any byte-stable, and leaves a string `input` alone |
+| Responses reasoning, Claude → GLM/DeepSeek | for a model without `signed_reasoning_replay`, signed and redacted envelope blocks are dropped on the Converse and tool-search lanes and the turns translate as if the items were absent; web search carriers still replay and their marks still declare the tool; Claude and GPT-6 keep today's replay |
+| Chat reasoning, Claude → GLM/DeepSeek | for a model without `signed_reasoning_replay`, a `brtc_v1.` capsule still restores the `toolUseId` on both sides and strips the `<think>` prefix but adds no `reasoningContent`; a failed HMAC and divergent parallel capsules are still a 400; Claude keeps today's replay |
 | Responses terminal state | completed, max-token incomplete, content-filter incomplete, failed |
 | Responses state | `store`, `previous_response_id`, and unresolved item references remain non-fatal and stateless |
 | Responses replayed hosted calls | `web_search_call` and `image_generation_call` input items add nothing on the Converse and tool-search lanes; the turns around them keep their order, merging, and reasoning boundaries |

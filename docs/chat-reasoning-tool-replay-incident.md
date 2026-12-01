@@ -117,6 +117,12 @@ HMAC 覆盖 capsule 前缀和 payload。客户端可以透明保存并回传 cap
 4. 在 `toolUse` 前插入原始推理块；
 5. 把 assistant `toolUse` 和 user `toolResult` 的 ID 都恢复为原始 `toolUseId`。
 
+第 4 步只对具备 `signed_reasoning_replay` 能力的目标模型执行，即 `config/models.toml`
+中的全部 Claude 和 Converse 上的 GPT-6。会话从 Claude 切到 GLM、DeepSeek 等其他
+Converse 模型后，这些模型会以 HTTP 400 拒绝带 `signature` 的 `reasoningText` 和
+`redactedContent`（2026-12-01 在 `zai.glm-5`、`deepseek.v3.2` 上实测）。此时网关照常执行
+第 1、2、3、5 步，只是不插入推理块；capsule 的 HMAC 校验和并行 capsule 一致性校验不变。
+
 网关不保存会话状态，不需要 Redis、数据库或粘性会话。
 
 ### 2.6 `tool_choice` 边界

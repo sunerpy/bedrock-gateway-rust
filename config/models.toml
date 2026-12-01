@@ -99,6 +99,22 @@
 #                               the model can call the tool. Requests without such
 #                               a tool keep the requested effort. Set on DeepSeek
 #                               V3.1.
+#   signed_reasoning_replay   – this model accepts signed reasoning in a replayed
+#                               assistant turn: reasoningText with its signature,
+#                               and redactedContent. The gateway replays those
+#                               blocks (/responses reasoning envelopes,
+#                               /chat/completions reasoning capsules) only to a
+#                               model with this flag. Other Converse models answer
+#                               400 to either field (live 2026-12-01 on zai.glm-5
+#                               and deepseek.v3.2: "This model doesn't support the
+#                               reasoningContent.reasoningText.signature field"),
+#                               so when a conversation moves to one of them from
+#                               Claude, the gateway drops those blocks and keeps
+#                               the turn's text and tool calls. A model that
+#                               returns signed or redacted reasoning itself needs
+#                               the flag to get it back. Set on the
+#                               anthropic.claude catch-all (every Claude id) and
+#                               on the openai.gpt-6 family entry.
 #
 # reasoning_path — selects the shape of the reasoning config the gateway emits:
 #   adaptive_thinking – additionalModelRequestFields.thinking=
@@ -480,10 +496,13 @@ reasoning_path = "adaptive_thinking"
 # Family catch-all: any unlisted anthropic.claude-* id auto-gets caching support.
 # MUST stay LAST among claude entries — matching is first-match substring, so
 # specific claude-* entries above win; this only catches NEW/unlisted Claude ids.
-# It grants no capability flags: flags are a union over every matching entry,
-# so a flag here would reach every Claude id.
+# Its params reach only unlisted ids, but its flags reach EVERY Claude id: flags
+# are a union over every matching entry. So it carries only a flag that holds
+# for the whole family: signed_reasoning_replay. Signed and redacted thinking is
+# Claude's own reasoning format, and every Claude id keeps getting it back
+# exactly as it did before the flag existed.
 match = "anthropic.claude"
-capabilities = []
+capabilities = ["signed_reasoning_replay"]
 [model.params]
 cache_min_tokens = 4096 # conservative floor for unlisted Claude versions
 
@@ -686,6 +705,15 @@ match = "openai.gpt-6-astra"
 capabilities = ["drop_sampling_params", "openai_text_format"]
 [model.params]
 reasoning_path = "openai_effort"
+
+[[model]]
+# GPT-6 family flags. GPT-6 on Converse returns its reasoning as redactedContent,
+# which the gateway keeps replaying to it, hence signed_reasoning_replay. No
+# params, and MUST stay AFTER every specific openai.gpt-6* entry above: params
+# come from the FIRST substring match, so those entries keep theirs, while flags
+# are the UNION of every match and this one reaches each GPT-6 id.
+match = "openai.gpt-6"
+capabilities = ["signed_reasoning_replay"]
 
 # ---------------------------------------------------------------------------
 # gpt-oss chat models via bedrock-mantle (chat_backend, /chat/completions ONLY)
