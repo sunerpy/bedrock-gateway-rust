@@ -193,7 +193,16 @@ The contract is:
 - Implement `none`, `auto`, `required`, and a specific function where the
   selected Bedrock model supports them.
 - Reject a forced tool choice that Bedrock does not support with extended
-  thinking instead of forwarding a request known to fail.
+  thinking instead of forwarding a request known to fail. On Chat that is a
+  forced choice next to `budget_tokens` thinking (live 2026-12-24: "Thinking
+  may not be enabled when tool_choice forces tool use"); adaptive thinking
+  takes a forced choice and it is sent.
+- For a model with `no_forced_tool_choice` (Claude Opus / Sonnet 5.5 and 5.6,
+  Fable 5.1 and 5.2), which Bedrock refuses any forced choice for ("tool_choice:
+  type \"tool\" and \"any\" are not supported for this model"), send `auto`
+  for `required` or a specific tool, on Chat, Responses and the tool-search
+  lane. Every declared tool stays declared; the model may still answer
+  without a call. A malformed `tool_choice` is still a 400.
 - Do not pretend to implement server-side stored state. Accept and ignore
   `previous_response_id` and unresolved `item_reference` so clients that bundle
   them are not interrupted; callers must still replay full history.
@@ -321,8 +330,8 @@ Mantle-backed models ignore the header.
 **Declaration and execution.** A request *declares* the synthetic tool when the
 header is `on`, a backend is configured and the model has the `web_search`
 capability (`config/models.toml`: every Claude, Qwen3 and Grok 4 model, Nova 2
-Lite, GLM, Kimi K3 and K3.1, DeepSeek V3.1 and V3.2, GPT-6 Sol, Astra, 6.1 and
-6.2 but not Luna, Mistral Large 3, Devstral 2 and Ministral 3, Nemotron Nano 3
+Lite, GLM, Kimi K3 and K3.1, DeepSeek V3.1 and V3.2, GPT-6 Sol, Astra, 6.1, 6.2
+and 6.3 Astra but not Luna, Mistral Large 3, Devstral 2 and Ministral 3, Nemotron Nano 3
 30B and Nano 12B, and MiniMax M2.1; the live survey behind the list and the
 models that stay off are in the flag-only section at the end of that file), or when its
 history carries the gateway's web search marks. It *executes* searches only in

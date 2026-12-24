@@ -61,7 +61,7 @@ Bedrock API key, and the gateway answers 403 `permission_denied` with the endpoi
 | `stream`, `stream_options`             | Server-sent events; `include_usage` adds a usage chunk before `data: [DONE]`                     |
 | `max_completion_tokens`, `max_tokens`  | The output limit; `max_completion_tokens` wins when both are set                                 |
 | `temperature`, `top_p`, `stop`         | Passed to Bedrock, except on the models that reject sampling parameters                          |
-| `tools`, `tool_choice`                 | Function tools; `tool_choice` can be `auto`, `none`, `required` or one function                   |
+| `tools`, `tool_choice`                 | Function tools; `tool_choice` can be `auto`, `none`, `required` or one function. Claude Opus / Sonnet 5.5 and 5.6 and Fable 5.1 / 5.2 refuse a forced choice, so `required` or one function is sent as `auto` there |
 | `response_format`                      | `json_schema` and `json_object`, sent to Bedrock as structured output; a model without it answers HTTP 400 |
 | `reasoning_effort`                     | Mapped to each model's reasoning; see [Caching and reasoning](../guide/caching-and-reasoning.md#reasoning) |
 | `extra_body`                           | `prompt_caching` controls the cache; every other key goes to Bedrock with the request            |
@@ -83,7 +83,7 @@ field for.
 | -------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `model`                                | Any model ID or short name                                                                        |
 | `input`, `instructions`                | A string or a list of items: messages with text and images, tool calls and their outputs, reasoning |
-| `tools`, `tool_choice`                 | `function` and `custom` tools, namespaced tools, and the `local_shell`, `shell` and `apply_patch` tools the client runs |
+| `tools`, `tool_choice`                 | `function` and `custom` tools, namespaced tools, and the `local_shell`, `shell` and `apply_patch` tools the client runs. On Claude Opus / Sonnet 5.5 and 5.6 and Fable 5.1 / 5.2 a forced `tool_choice` is sent as `auto` |
 | `stream`                               | Typed events from `response.created` to `response.completed`, `response.incomplete` or `response.failed`, with no `[DONE]` |
 | `max_output_tokens`                    | The output limit; an answer cut by it ends as `incomplete`                                        |
 | `temperature`, `top_p`                 | Passed to Bedrock, except on the models that reject them                                         |

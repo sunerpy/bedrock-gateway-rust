@@ -80,7 +80,7 @@ use crate::bedrock::capsule::CapsuleRuntime;
 use crate::bedrock::client::{region_config_override, BedrockClients};
 use crate::bedrock::translate::{to_converse_args, ConverseArgs, ConverseExtras, ImageResolver};
 use crate::bedrock::{cache, reasoning, response, stream, tools};
-use crate::config::{AppSettings, Capability, RegionRoutingConfig};
+use crate::config::{AppSettings, Capability, ReasoningPath, RegionRoutingConfig};
 use crate::domain::{
     ChatProvider, ChatStream, ModelCapabilities, NormalizedChatRequest, RouteOverride,
 };
@@ -784,7 +784,7 @@ impl BedrockChatProvider {
         // Build a toolConfig from request tools + tool_choice. The llama skip is
         // computed HERE (composition layer) from the resolved model id.
         let skip_tool_choice = skip_tool_choice_for(resolved);
-        let tool_config = match &chat.tools {
+        let mut tool_config = match &chat.tools {
             // Bedrock has no `none` choice. Omitting toolConfig is the only
             // representation that prevents a fresh request selecting a tool.
             Some(_) if tool_choice_none => None,
@@ -795,16 +795,30 @@ impl BedrockChatProvider {
             )?),
             _ => None,
         };
-        let forced_tool_choice = matches!(
+        let mut forced_tool_choice = matches!(
             &chat.tool_choice,
             crate::openai::schema::ToolChoice::String(choice) if choice == "required"
         ) || matches!(
             &chat.tool_choice,
             crate::openai::schema::ToolChoice::Object(_)
         );
+        if forced_tool_choice && caps.has(resolved, Capability::NoForcedToolChoice) {
+            if let Some(config) = tool_config.as_mut() {
+                tools::send_auto_tool_choice(config);
+                tracing::debug!(
+                    request_id = %req.request_id,
+                    model = %resolved,
+                    "forced tool_choice sent as auto because the model refuses forced tool use"
+                );
+            }
+            forced_tool_choice = false;
+        }
+        // Bedrock refuses a forced choice next to budget_tokens thinking
+        // ("Thinking may not be enabled when tool_choice forces tool use") and
+        // accepts it next to adaptive thinking (live 2026-12-24).
         if forced_tool_choice
             && !reasoning_outcome.is_empty()
-            && caps.reasoning_path(resolved).requires_signature_replay()
+            && caps.reasoning_path(resolved) == ReasoningPath::BudgetTokens
         {
             return Err(AppError::BadRequest(
                 "forced tool_choice ('required' or a specific tool) is not supported when extended thinking is enabled; use 'auto' or 'none'"

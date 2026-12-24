@@ -98,6 +98,8 @@ pub fn supports_caching(model: &str, caps: &dyn ModelCapabilities) -> bool {
 
 | 模型                  | Model ID（foundation id）                 | cache_min_tokens | 1h TTL | config 条目                |
 | --------------------- | ----------------------------------------- | ---------------- | ------ | -------------------------- |
+| Claude Sonnet 5.6     | anthropic.claude-sonnet-5-6               | 512              | 是     | `claude-sonnet-5-6`        |
+| Claude Opus 5.6       | anthropic.claude-opus-5-6                 | 512              | 是     | `claude-opus-5-6`          |
 | Claude Haiku 5.5      | anthropic.claude-haiku-5-5                | 512              | 是     | `claude-haiku-5-5`         |
 | Claude Sonnet 5.5     | anthropic.claude-sonnet-5-5               | 512              | 是     | `claude-sonnet-5-5`        |
 | Claude Opus 5.5       | anthropic.claude-opus-5-5                 | 512              | 是     | `claude-opus-5-5`          |
@@ -124,6 +126,8 @@ pub fn supports_caching(model: &str, caps: &dyn ModelCapabilities) -> bool {
 
 | Model                | Model ID                                  | Min tokens/checkpoint | Max checkpoints |
 | -------------------- | ----------------------------------------- | --------------------- | --------------- |
+| Claude Sonnet 5.6    | anthropic.claude-sonnet-5-6               | 512                   | 4               |
+| Claude Opus 5.6      | anthropic.claude-opus-5-6                 | 512                   | 4               |
 | Claude Haiku 5.5     | anthropic.claude-haiku-5-5                | 512                   | 4               |
 | Claude Sonnet 5.5    | anthropic.claude-sonnet-5-5               | 512                   | 4               |
 | Claude Opus 5.5      | anthropic.claude-opus-5-5                 | 512                   | 4               |
@@ -263,9 +267,9 @@ high / xhigh / max -> budget = effective_max - 1
 | reasoning_path      | 适用模型示例                                                   | Bedrock wire 字段                                                             |
 | ------------------- | -------------------------------------------------------------- | ----------------------------------------------------------------------------- |
 | `budget_tokens`     | claude-sonnet-4-x                                              | `reasoning_config = {type: "enabled", budget_tokens: N}`                      |
-| `adaptive_thinking` | claude-opus-4-6/4-7/4-8/5/5-5、claude-sonnet-5/5-5、claude-haiku-5-5、claude-fable-5/5-1 | `thinking = {type: "adaptive", display: "summarized"} + output_config.effort` |
+| `adaptive_thinking` | claude-opus-4-6/4-7/4-8/5/5-5/5-6、claude-sonnet-5/5-5/5-6、claude-haiku-5-5、claude-fable-5/5-1/5-2 | `thinking = {type: "adaptive", display: "summarized"} + output_config.effort` |
 | `deepseek_string`   | deepseek.v3（V3.1、V3.2）、zai.glm（GLM-5、4.7、4.7-Flash）    | `reasoning_config = "<字符串>"`（经 `reasoning_effort_map` 改写，见下文）     |
-| `openai_effort`     | openai.gpt-6.1-sol / gpt-6.1-terra / gpt-6-sol / gpt-6-luna / gpt-6-astra      | `reasoning = {effort: "<effort>"}`（原样透传，模型不支持的值由上游 400）      |
+| `openai_effort`     | openai.gpt-6.3-astra / gpt-6.2-sol / gpt-6.2-astra / gpt-6.1-sol / gpt-6.1-terra / gpt-6-sol / gpt-6-luna / gpt-6-astra      | `reasoning = {effort: "<effort>"}`（原样透传，模型不支持的值由上游 400）      |
 | `none`              | 无推理能力模型；zai.glm-5.3（保持模型默认推理）                | 无（reasoning_effort 被忽略）                                                 |
 
 **`reasoning_effort_map`：把 effort 改写成模型接受的字符串。** `[model.params]` 里的内联表，键是 OpenAI effort 名（`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`），值是发给 Bedrock 的字符串。它作用于所有发送 effort 字符串的路径：`adaptive_thinking` 的 `output_config.effort`、`deepseek_string` 的 `reasoning_config`、`openai_effort` 的 `reasoning.effort`。表里没写的级别原样发送；`budget_tokens` 发送的是数字，不读这张表；未知的键会让整个文件解析失败。和其他参数一样，它只取第一个命中的条目。没有配置这张表的模型，发送内容与以前完全相同。

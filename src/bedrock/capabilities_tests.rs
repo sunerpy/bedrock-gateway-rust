@@ -501,6 +501,8 @@ fn cache_min_tokens_per_claude_version_floors() {
     assert_eq!(floor("claude-fable-5-1"), Some(512));
     assert_eq!(floor("claude-mythos-5"), Some(512));
     assert_eq!(floor("claude-mythos-5-1"), Some(512));
+    assert_eq!(floor("claude-opus-5-6"), Some(512));
+    assert_eq!(floor("claude-sonnet-5-6"), Some(512));
     // 1,024-token floors.
     assert_eq!(floor("claude-sonnet-4-5"), Some(1024));
     assert_eq!(floor("claude-sonnet-4-6"), Some(1024));
@@ -711,6 +713,58 @@ fn claude_5_5_entries_win_params_over_their_5_parents() {
 }
 
 #[test]
+fn claude_5_6_entries_win_params_over_their_5_parents() {
+    // Sonnet 5 keeps its 1,024 floor; Sonnet 5.6 and Opus 5.6 take 512, so
+    // their own entries must be matched before `claude-sonnet-5` /
+    // `claude-opus-5`.
+    let c = caps();
+    for model in [
+        "global.anthropic.claude-sonnet-5-6",
+        "us.anthropic.claude-sonnet-5-6",
+        "global.anthropic.claude-opus-5-6",
+        "us.anthropic.claude-opus-5-6",
+    ] {
+        assert_eq!(c.cache_min_tokens(model), Some(512), "{model}");
+        assert_eq!(c.reasoning_path(model), ReasoningPath::AdaptiveThinking);
+        assert!(c.has(model, Capability::AdaptiveThinking), "{model}");
+        assert!(c.has(model, Capability::DropSamplingParams), "{model}");
+        assert!(c.has(model, Capability::NoAssistantPrefill), "{model}");
+        assert!(c.has(model, Capability::CacheTtl1h), "{model}");
+        assert!(c.has(model, Capability::ToolSearch), "{model}");
+        assert!(c.has(model, Capability::SignedReasoningReplay), "{model}");
+        assert!(!c.has(model, Capability::Context1mBeta), "{model}");
+    }
+}
+
+#[test]
+fn no_forced_tool_choice_reaches_only_the_refusing_claude_ids() {
+    let c = caps();
+    for model in [
+        "global.anthropic.claude-opus-5-6",
+        "us.anthropic.claude-sonnet-5-6",
+        FULL_SONNET_5_5,
+        FULL_OPUS_5_5,
+        "claude-sonnet-5-5",
+        FULL_FABLE_5_1,
+        "global.anthropic.claude-fable-5-2",
+    ] {
+        assert!(c.has(model, Capability::NoForcedToolChoice), "{model}");
+    }
+    for model in [
+        FULL_OPUS_5,
+        "global.anthropic.claude-sonnet-5",
+        "global.anthropic.claude-haiku-5-5",
+        "global.anthropic.claude-fable-5",
+        FULL_OPUS_4_8,
+        FULL_SONNET_4_5,
+        "global.openai.gpt-6.3-astra",
+        "zai.glm-5",
+    ] {
+        assert!(!c.has(model, Capability::NoForcedToolChoice), "{model}");
+    }
+}
+
+#[test]
 fn web_search_reaches_every_claude_id_through_the_catch_all() {
     // The flag sits on the `anthropic.claude` catch-all, so every Claude id
     // gets it through the union over matching entries, listed or not, while
@@ -720,6 +774,8 @@ fn web_search_reaches_every_claude_id_through_the_catch_all() {
         FULL_SONNET_5_5,
         FULL_OPUS_5_5,
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
+        "claude-opus-5-6",
         FULL_OPUS_5,
         "global.anthropic.claude-sonnet-5",
         "us.anthropic.claude-haiku-5-5",
@@ -792,6 +848,9 @@ fn gpt_6_aliases_target_global_profiles_and_resolve_converse_capabilities() {
         ("gpt-6-sol", "global.openai.gpt-6-sol"),
         ("gpt-6-luna", "global.openai.gpt-6-luna"),
         ("gpt-6-astra", "global.openai.gpt-6-astra"),
+        ("gpt-6.3-astra", "global.openai.gpt-6.3-astra"),
+        ("gpt-6.2-sol", "global.openai.gpt-6.2-sol"),
+        ("gpt-6.2-astra", "global.openai.gpt-6.2-astra"),
     ] {
         assert_eq!(c.alias_target(alias).as_deref(), Some(profile));
         for model in [alias, profile, &profile.replacen("global.", "us.", 1)] {
@@ -1011,6 +1070,10 @@ fn web_search_capability_matches_the_live_survey() {
         "global.anthropic.claude-sonnet-4-6",
         "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
         "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "global.anthropic.claude-opus-5-6",
+        "us.anthropic.claude-opus-5-6",
+        "global.anthropic.claude-sonnet-5-6",
+        "us.anthropic.claude-sonnet-5-6",
         // GPT-6 on Converse
         "global.openai.gpt-6-sol",
         "us.openai.gpt-6-astra",
@@ -1018,6 +1081,9 @@ fn web_search_capability_matches_the_live_survey() {
         "global.openai.gpt-6.1-terra",
         "global.openai.gpt-6.2-sol",
         "us.openai.gpt-6.2-astra",
+        "global.openai.gpt-6.3-astra",
+        "us.openai.gpt-6.3-astra",
+        "gpt-6.3-astra",
         // Nova 2 Lite
         "global.amazon.nova-2-lite-v1:0",
         "us.amazon.nova-2-lite-v1:0",

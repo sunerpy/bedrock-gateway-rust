@@ -51,7 +51,7 @@
 | `stream`、`stream_options`                           | Server-sent events；`include_usage` 会在 `data: [DONE]` 之前加一个用量 chunk           |
 | `max_completion_tokens`、`max_tokens`                | 输出上限；两者都设置时以 `max_completion_tokens` 为准                                  |
 | `temperature`、`top_p`、`stop`                       | 传给 Bedrock，拒绝采样参数的模型除外                                                   |
-| `tools`、`tool_choice`                               | 函数工具；`tool_choice` 可以是 `auto`、`none`、`required` 或某一个函数                 |
+| `tools`、`tool_choice`                               | 函数工具；`tool_choice` 可以是 `auto`、`none`、`required` 或某一个函数。Claude Opus / Sonnet 5.5 与 5.6、Fable 5.1 / 5.2 不接受强制工具选择，`required` 或指定函数会改为 `auto` 发送 |
 | `response_format`                                    | `json_schema` 和 `json_object`，作为结构化输出发给 Bedrock；不支持的模型返回 HTTP 400 |
 | `reasoning_effort`                                   | 映射为每个模型的推理方式，见[缓存与推理](../guide/caching-and-reasoning.md#推理)       |
 | `extra_body`                                         | `prompt_caching` 控制缓存；其他所有键随请求一起发给 Bedrock                            |
@@ -69,7 +69,7 @@
 | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | `model`                         | 任意模型 ID 或简称                                                                                                                |
 | `input`、`instructions`         | 字符串或条目列表：包含文本和图片的消息、工具调用及其输出、推理                                                                    |
-| `tools`、`tool_choice`          | `function` 和 `custom` 工具、带命名空间的工具，以及由客户端执行的 `local_shell`、`shell` 和 `apply_patch` 工具                    |
+| `tools`、`tool_choice`          | `function` 和 `custom` 工具、带命名空间的工具，以及由客户端执行的 `local_shell`、`shell` 和 `apply_patch` 工具。在 Claude Opus / Sonnet 5.5 与 5.6、Fable 5.1 / 5.2 上，强制 `tool_choice` 会改为 `auto` 发送 |
 | `stream`                        | 带类型的事件，从 `response.created` 开始，以 `response.completed`、`response.incomplete` 或 `response.failed` 结束，没有 `[DONE]` |
 | `max_output_tokens`             | 输出上限；因它而截断的回答以 `incomplete` 结束                                                                                    |
 | `temperature`、`top_p`          | 传给 Bedrock，拒绝这两个参数的模型除外                                                                                            |

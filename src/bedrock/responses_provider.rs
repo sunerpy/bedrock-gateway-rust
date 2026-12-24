@@ -266,6 +266,21 @@ impl BedrockResponsesProvider {
         // Built before reasoning, which depends on whether it offers a tool.
         let (mut tool_config, mut tool_registry) =
             build_responses_tool_config_with_registry(req, tool_search, web_search)?;
+        // The Converse and the tool-search lane both read this config, so one
+        // rewrite covers both.
+        if caps.has(resolved, Capability::NoForcedToolChoice) {
+            if let Some(config) = tool_config.as_mut() {
+                let before = config.get("toolChoice").cloned();
+                tools::send_auto_tool_choice(config);
+                if before.as_ref() != config.get("toolChoice") {
+                    tracing::debug!(
+                        request_id = %request_id,
+                        model = %resolved,
+                        "forced tool_choice sent as auto because the model refuses forced tool use"
+                    );
+                }
+            }
+        }
 
         // A tool the model may call on this turn: one declared to Bedrock
         // (hosted tools without an equivalent never are) under a `tool_choice`

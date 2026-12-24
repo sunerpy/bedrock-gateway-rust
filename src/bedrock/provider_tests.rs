@@ -348,11 +348,12 @@ async fn chat_assemble_enables_signature_reasoning_on_first_tool_turn_with_encod
 
 #[tokio::test]
 async fn chat_assemble_rejects_forced_tool_choice_with_extended_thinking() {
-    let provider = test_provider_with_reasoning_path_and_capsule_encoder(
-        ReasoningPath::AdaptiveThinking,
-        true,
-    )
-    .await;
+    // Live 2026-12-24: budget_tokens thinking with toolChoice any / tool is a
+    // Bedrock 400 ("Thinking may not be enabled when tool_choice forces tool
+    // use"), so the gateway rejects it before sending.
+    let provider =
+        test_provider_with_reasoning_path_and_capsule_encoder(ReasoningPath::BudgetTokens, true)
+            .await;
 
     for tool_choice in [
         OpenAiToolChoice::String("required".to_string()),
@@ -378,6 +379,50 @@ async fn chat_assemble_rejects_forced_tool_choice_with_extended_thinking() {
             .expect_err("forced tool choice must fail before Bedrock");
 
         assert!(matches!(error, AppError::BadRequest(_)));
+    }
+}
+
+#[tokio::test]
+async fn chat_assemble_sends_forced_tool_choice_with_adaptive_thinking() {
+    // Live 2026-12-24: adaptive thinking with toolChoice any / tool answers 200
+    // (Opus 5, Sonnet 5, Haiku 5.5, Fable 5, Opus 4.6-4.8), so the forced
+    // choice is sent as asked.
+    let provider = test_provider_with_reasoning_path_and_capsule_encoder(
+        ReasoningPath::AdaptiveThinking,
+        true,
+    )
+    .await;
+    for (tool_choice, expected) in [
+        (
+            OpenAiToolChoice::String("required".to_string()),
+            json!({ "any": {} }),
+        ),
+        (
+            OpenAiToolChoice::Object(json!({
+                "type": "function",
+                "function": { "name": "get_weather" }
+            })),
+            json!({ "tool": { "name": "get_weather" } }),
+        ),
+    ] {
+        let mut request = base_chat_request(
+            vec![OpenAiMessage::User {
+                name: None,
+                content: crate::openai::schema::ContentInput::Text("weather?".to_string()),
+            }],
+            Some(vec![function_tool("get_weather", "Real weather tool")]),
+        );
+        request.reasoning_effort = Some(ReasoningEffort::Medium);
+        request.tool_choice = tool_choice;
+        let req = normalized_chat_request(request);
+
+        let (args, _) = provider.assemble(&req, false).await.expect("assemble");
+
+        assert_eq!(
+            args.tool_config.expect("toolConfig")["toolChoice"],
+            expected
+        );
+        assert!(args.additional_model_request_fields.is_some());
     }
 }
 
@@ -410,7 +455,21 @@ async fn signed_reasoning_requirement_follows_the_reasoning_path() {
 
 /// A provider resolving capabilities from the shipped `config/models.toml`.
 async fn project_config_provider() -> BedrockChatProvider {
-    let settings = Arc::new(test_settings());
+    project_config_provider_with_capsule_encoder(false).await
+}
+
+/// [`project_config_provider`] with the reasoning capsule encoder on, as in
+/// production: Claude Chat tool requests keep their reasoning only then.
+async fn project_config_provider_with_capsule_encoder(
+    encoder_enabled: bool,
+) -> BedrockChatProvider {
+    let mut settings = test_settings();
+    if encoder_enabled {
+        settings.chat_reasoning_capsule_enabled = true;
+        settings.chat_reasoning_capsule_active_kid = Some("current".to_string());
+        settings.chat_reasoning_capsule_keys = Some("current:c2VjcmV0".to_string());
+    }
+    let settings = Arc::new(settings);
     let capsule = Arc::new(resolve_capsule_runtime(&settings).expect("capsule runtime resolves"));
     let sdk_config = build_aws_config(&settings).await;
     let config = crate::config::ModelCapabilityConfig::load("config/models.toml")
@@ -449,6 +508,103 @@ async fn assembled_reasoning(
 ) -> Option<Value> {
     let (args, _) = provider.assemble(req, false).await.expect("assemble");
     args.additional_model_request_fields
+}
+
+/// A one-turn request to `model` that declares the weather tool and asks for
+/// `tool_choice`, with `reasoning_effort` when given.
+fn forced_choice_request(
+    model: &str,
+    tool_choice: OpenAiToolChoice,
+    effort: Option<ReasoningEffort>,
+) -> NormalizedChatRequest {
+    let mut request = base_chat_request(
+        vec![OpenAiMessage::User {
+            name: None,
+            content: crate::openai::schema::ContentInput::Text("weather?".to_string()),
+        }],
+        Some(vec![function_tool("get_weather", "Real weather tool")]),
+    );
+    request.model = model.to_string();
+    request.tool_choice = tool_choice;
+    request.reasoning_effort = effort;
+    normalized_chat_request(request)
+}
+
+fn forced_choices() -> [OpenAiToolChoice; 2] {
+    [
+        OpenAiToolChoice::String("required".to_string()),
+        OpenAiToolChoice::Object(json!({
+            "type": "function",
+            "function": { "name": "get_weather" }
+        })),
+    ]
+}
+
+#[tokio::test]
+async fn chat_assemble_sends_auto_for_a_model_that_refuses_forced_tool_choice() {
+    // Live 2026-12-24: Claude 5.5 / 5.6 and Fable 5.1 / 5.2 answer 400 to
+    // toolChoice any and tool, with or without thinking. The gateway sends
+    // auto and keeps every declared tool. The capsule encoder is on, as in
+    // production, so the High runs really carry reasoning.
+    let provider = project_config_provider_with_capsule_encoder(true).await;
+    for model in [
+        "global.anthropic.claude-sonnet-5-6",
+        "us.anthropic.claude-opus-5-6",
+        "global.anthropic.claude-sonnet-5-5",
+        "global.anthropic.claude-fable-5-2",
+    ] {
+        for choice in forced_choices() {
+            for effort in [None, Some(ReasoningEffort::High)] {
+                let req = forced_choice_request(model, choice.clone(), effort);
+                let (args, _) = provider
+                    .assemble(&req, false)
+                    .await
+                    .unwrap_or_else(|e| panic!("{model}: {e}"));
+                assert_eq!(
+                    args.additional_model_request_fields.is_some(),
+                    effort.is_some(),
+                    "{model} {effort:?}"
+                );
+                let tool_config = args.tool_config.expect("toolConfig");
+                assert_eq!(tool_config["toolChoice"], json!({ "auto": {} }), "{model}");
+                assert_eq!(first_tool_name(&tool_config), Some("get_weather"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_assemble_keeps_forced_tool_choice_where_bedrock_accepts_it() {
+    let provider = project_config_provider().await;
+    for model in [
+        "global.anthropic.claude-opus-5",
+        "global.anthropic.claude-haiku-5-5",
+        "global.openai.gpt-6.3-astra",
+        "zai.glm-5",
+    ] {
+        let req = forced_choice_request(model, forced_choices()[0].clone(), None);
+        let (args, _) = provider.assemble(&req, false).await.expect("assemble");
+        assert_eq!(
+            args.tool_config.expect("toolConfig")["toolChoice"],
+            json!({ "any": {} }),
+            "{model}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn chat_assemble_still_rejects_a_malformed_forced_tool_choice() {
+    let provider = project_config_provider().await;
+    let req = forced_choice_request(
+        "global.anthropic.claude-sonnet-5-6",
+        OpenAiToolChoice::Object(json!({ "type": "function" })),
+        None,
+    );
+    let error = provider
+        .assemble(&req, false)
+        .await
+        .expect_err("a tool_choice without function stays a 400");
+    assert!(matches!(error, AppError::BadRequest(_)));
 }
 
 #[tokio::test]
