@@ -142,6 +142,12 @@ Converse 模型后，这些模型会以 HTTP 400 拒绝带 `signature` 的 `reas
 且本次确实启用了扩展思考时返回明确的 400；`auto`、未指定 `tool_choice`、DeepSeek
 字符串推理和非推理请求不受影响。
 
+2026-12-24 更新：实测只有 `budget_tokens` 思考会拒绝强制工具选择（"Thinking may
+not be enabled when tool_choice forces tool use"），adaptive 思考可以接受，所以网关
+的 400 只保留给 `budget_tokens`。Claude Opus / Sonnet 5.5 与 5.6、Fable 5.1 与 5.2
+在任何情况下都拒绝强制工具选择，这些模型带 `no_forced_tool_choice`，网关改发
+`auto`。
+
 ## 三、事故 B：本地 HTTP 转发帧损坏
 
 ### 3.1 现象

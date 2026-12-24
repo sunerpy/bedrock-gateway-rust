@@ -39,9 +39,10 @@
 #                               top_p; when set, the gateway strips both from the
 #                               request. Stronger than temperature_topp_conflict
 #                               (which only drops top_p when temperature is present).
-#                               Applies to Claude Opus 4.7+, Sonnet 5 / 5.5,
-#                               Fable/Mythos 5 including Fable 5.1, and the
-#                               GPT-6 family on Converse.
+#                               Applies to Claude Opus 4.7+, Sonnet 5 / 5.5 /
+#                               5.6, Haiku 5.5, Fable 5 / 5.1 / 5.2, Mythos 5 /
+#                               5.1 / Preview, Grok 4, Kimi K3 and the GPT-6
+#                               family on Converse.
 #   structured_output         – retired: still parses, so an older registry
 #                               keeps loading, but changes nothing. Every OpenAI
 #                               response_format / text.format (json_object or
@@ -63,9 +64,11 @@
 #                               (5m is always allowed for any caching-capable model).
 #                               The gate is this config flag — never a model-name
 #                               check in code. Set on every model whose AWS model
-#                               card lists 1h TTL support: the Claude 4.5-gen
-#                               family (Sonnet/Haiku/Opus 4-5), Sonnet 5, and
-#                               Fable 5 / Fable 5.1.
+#                               card lists 1h TTL support: every listed Claude
+#                               entry from Sonnet / Haiku / Opus 4.5 on (Sonnet
+#                               4.6, Opus 4.6-4.8, Opus / Sonnet 5, 5.5 and 5.6,
+#                               Haiku 5.5, Fable 5 / 5.1 / 5.2, Mythos 5 / 5.1 /
+#                               Preview).
 #   tool_search               – this model takes client-executed tool search on
 #                               /responses: a request carrying
 #                               {"type":"tool_search","execution":"client"} or
@@ -93,10 +96,13 @@
 #                               the Claude, Nova, Grok 4, zai.glm,
 #                               moonshotai.kimi-k3 and deepseek.v3 family
 #                               entries, the GPT-6 Sol / Astra / 6.1 / 6.2
-#                               entries, and the flag-only entries at the end
-#                               of this file (Nova 2 Lite, GPT-6.2, Qwen3,
-#                               Mistral, Nemotron Nano, MiniMax M2.1), which also
-#                               list the models that stay off and why.
+#                               entries; and where the 2026-12-24 run of the
+#                               gateway's own loop passed: the Claude 5.6 and
+#                               GPT-6.3 Astra entries;
+#                               and the flag-only entries at the end of this
+#                               file (Nova 2 Lite, Qwen3, Mistral, Nemotron
+#                               Nano, MiniMax M2.1), which also list the models
+#                               that stay off and why.
 #   no_reasoning_with_tools   – this model does not call tools while it thinks;
 #                               when set and a request offers a tool the model
 #                               may call (/chat/completions: non-empty tools with
@@ -123,6 +129,18 @@
 #                               the flag to get it back. Set on the
 #                               anthropic.claude catch-all (every Claude id) and
 #                               on the openai.gpt-6 family entry.
+#   no_forced_tool_choice     – Bedrock refuses any forced tool choice for this
+#                               model (toolChoice any / tool: "tool_choice: type
+#                               \"tool\" and \"any\" are not supported for this
+#                               model"), with or without thinking. When a request
+#                               asks for tool_choice "required" or a specific
+#                               tool, the gateway sends auto instead and keeps
+#                               every declared tool, on /chat/completions,
+#                               /responses and the tool-search lane. Set on
+#                               Claude Opus / Sonnet 5.5 and 5.6 and Fable 5.1 /
+#                               5.2 (live 2026-12-24). Opus / Sonnet 5, Haiku
+#                               5.5, Fable 5, the 4.x models, GPT-6.x and the
+#                               open-weight models take a forced choice.
 #
 # reasoning_path — selects the shape of the reasoning config the gateway emits:
 #   adaptive_thinking – additionalModelRequestFields.thinking=
@@ -206,6 +224,18 @@ to = "global.openai.gpt-6.1-sol"
 [[alias]]
 from = "gpt-6.1-terra"
 to = "global.openai.gpt-6.1-terra"
+
+[[alias]]
+from = "gpt-6.3-astra"
+to = "global.openai.gpt-6.3-astra"
+
+[[alias]]
+from = "gpt-6.2-sol"
+to = "global.openai.gpt-6.2-sol"
+
+[[alias]]
+from = "gpt-6.2-astra"
+to = "global.openai.gpt-6.2-astra"
 
 [[alias]]
 from = "gpt-6-sol"
@@ -346,13 +376,41 @@ cache_min_tokens = 1024 # AWS prompt-caching table row `anthropic.claude-opus-4-
 reasoning_path = "adaptive_thinking"
 
 [[model]]
+# Claude Opus 5.6 — MUST stay BEFORE `claude-opus-5`: params come from the
+# FIRST substring match and "claude-opus-5" is a substring of
+# "claude-opus-5-6" ("claude-opus-5-5" is not). Live (2026-12-24,
+# global.anthropic.claude-opus-5-6) it behaves like Opus 5.5: temperature and
+# top_p are "deprecated for this model", assistant prefill is refused, adaptive
+# thinking takes effort low..max, structured output and a 1h cachePoint are
+# accepted, a 684-token prompt reads 680 tokens from cache, the client tool-search lane
+# (InvokeModel, defer_loading + tool_reference) answers 200, and the gateway's
+# web search loop passed 24 of 24 turns (stream, non-stream, replayed
+# follow-up). The catch-all below already gives it web_search; the flag sits
+# here too so a bare `claude-opus-5-6` id keeps it, as with 5.5.
+match = "claude-opus-5-6"
+capabilities = [
+  "no_assistant_prefill",
+  "adaptive_thinking",
+  "drop_sampling_params",
+  "cache_ttl_1h",
+  "tool_search",
+  "web_search",
+  "no_forced_tool_choice",
+]
+[model.params]
+cache_min_tokens = 512 # AWS prompt-caching table row `anthropic.claude-opus-5-6`: 512 min tokens/checkpoint, 4 checkpoints, 5m + 1h TTL
+reasoning_path = "adaptive_thinking"
+
+[[model]]
 # Claude Opus 5.5 — MUST stay BEFORE `claude-opus-5`: params come from the
 # FIRST substring match and "claude-opus-5" is a substring of
 # "claude-opus-5-5", so declaring 5 first would hand 5.5 Opus 5's params.
 # AWS model card (model-card-anthropic-claude-opus-5-5): 1M context with no
 # beta opt-in, 128K max output, adaptive thinking always on (effort low..max,
 # default medium), temperature/top_p deprecated (live: "`temperature` is
-# deprecated for this model"), structured outputs NOT supported.
+# deprecated for this model"). The card at launch said structured outputs
+# were NOT supported; Bedrock accepts them since 2026-10-10 (live) and the card
+# now lists them.
 match = "claude-opus-5-5"
 capabilities = [
   "no_assistant_prefill",
@@ -361,6 +419,7 @@ capabilities = [
   "cache_ttl_1h",
   "tool_search",
   "web_search",
+  "no_forced_tool_choice",
 ]
 [model.params]
 cache_min_tokens = 512 # AWS prompt-caching table row `anthropic.claude-opus-5-5`: 512 min tokens/checkpoint, 4 checkpoints, 5m + 1h TTL
@@ -380,11 +439,31 @@ cache_min_tokens = 512 # AWS prompt-caching table row `anthropic.claude-opus-5`:
 reasoning_path = "adaptive_thinking"
 
 [[model]]
+# Claude Sonnet 5.6 — MUST stay BEFORE `claude-sonnet-5` (same first-match
+# params rule as Opus 5.6 above; Sonnet 5 keeps a 1,024 floor). Live
+# (2026-12-24, global.anthropic.claude-sonnet-5-6): same behavior as Opus 5.6,
+# including the tool-search lane and 24 of 24 web search turns.
+match = "claude-sonnet-5-6"
+capabilities = [
+  "no_assistant_prefill",
+  "adaptive_thinking",
+  "drop_sampling_params",
+  "cache_ttl_1h",
+  "tool_search",
+  "web_search",
+  "no_forced_tool_choice",
+]
+[model.params]
+cache_min_tokens = 512 # AWS prompt-caching table row `anthropic.claude-sonnet-5-6`: 512 min tokens/checkpoint, 4 checkpoints, 5m + 1h TTL
+reasoning_path = "adaptive_thinking"
+
+[[model]]
 # Claude Sonnet 5.5 — MUST stay BEFORE `claude-sonnet-5` (same first-match
 # params rule as Opus 5.5 above). AWS model card
 # (model-card-anthropic-claude-sonnet-5-5): 1M context with no beta opt-in,
 # 128K max output, adaptive thinking on by default (effort low..max, default
-# high), structured outputs NOT supported. Live: temperature/top_p deprecated
+# high); structured outputs, listed as unsupported at launch, are accepted
+# since 2026-10-10 (live). Live: temperature/top_p deprecated
 # and "This model does not support assistant message prefill".
 match = "claude-sonnet-5-5"
 capabilities = [
@@ -394,6 +473,7 @@ capabilities = [
   "cache_ttl_1h",
   "tool_search",
   "web_search",
+  "no_forced_tool_choice",
 ]
 [model.params]
 cache_min_tokens = 512 # AWS prompt-caching table row `anthropic.claude-sonnet-5-5`: 512 min tokens/checkpoint, 4 checkpoints, 5m + 1h TTL
@@ -466,6 +546,7 @@ capabilities = [
   "drop_sampling_params",
   "cache_ttl_1h",
   "tool_search",
+  "no_forced_tool_choice",
 ]
 [model.params]
 cache_min_tokens = 512 # AWS prompt-caching table row `anthropic.claude-fable-5-2`: 512 min tokens/checkpoint, 4 checkpoints, 5m + 1h TTL
@@ -491,6 +572,7 @@ capabilities = [
   "drop_sampling_params",
   "cache_ttl_1h",
   "tool_search",
+  "no_forced_tool_choice",
 ]
 [model.params]
 cache_min_tokens = 512 # AWS model card + prompt-caching table: 512 min tokens/checkpoint, 4 checkpoints, 5m + 1h TTL
@@ -524,7 +606,7 @@ reasoning_path = "adaptive_thinking"
 # exactly as it did before the flag existed. web_search: every callable Claude
 # id in the us-east-2 catalog ran the gateway's search loop (live 2026-12-01:
 # 5.5, 5, Haiku 5.5, Fable 5 / 5.1 / 5.2, Opus 4.5-4.8, Sonnet 4.5 / 4.6, Haiku
-# 4.5), adaptive and budget_tokens thinking alike. Sonnet 4 and Claude 3 Haiku
+# 4.5; 5.6 on 2026-12-24), adaptive and budget_tokens thinking alike. Sonnet 4 and Claude 3 Haiku
 # ("reached the end of its life") and Opus 4.1 (Legacy) answer 400 either way. The Sonnet / Opus
 # 5.5 entries keep their own web_search flag from before, so a bare
 # `claude-*-5-5` id without the `anthropic.` prefix keeps it too.
@@ -715,9 +797,11 @@ available_regions = ["us-east-1", "us-east-2", "us-west-2"]
 # (live 404 "The model 'openai.gpt-6.1-sol' does not exist"; the GPT-6.1 Sol
 # model card serves mantle only in us-east-1) and are profile-only on
 # bedrock-runtime (`us.` / `global.` ids), which Converse serves on both
-# surfaces. Live Converse behavior, all five models (GPT-6.1 Terra re-probed
-# 2026-11-13; it also refuses effort "minimal" and, like the others,
-# stopSequences, which has no flag and reaches the client as Bedrock's 400):
+# surfaces. Live Converse behavior, all eight models (GPT-6.1 Terra re-probed
+# 2026-11-13, GPT-6.2 Sol / Astra and GPT-6.3 Astra 2026-12-24). Every one
+# refuses effort "minimal"; 6 Astra, 6.1 Sol, 6.2 and 6.3 Astra refuse "none"
+# too; all refuse stopSequences, which has no flag and reaches the client as
+# Bedrock's 400:
 # - temperature / topP → 400 "This model doesn't support the temperature
 #   field", hence drop_sampling_params;
 # - additionalModelRequestFields.reasoning.effort is the effort knob
@@ -730,7 +814,32 @@ available_regions = ["us-east-1", "us-east-2", "us-west-2"]
 # caching still applies), so there is deliberately no cache_min_tokens.
 # web_search (live 2026-12-01, direct Converse with the gateway's tool): Sol,
 # Astra, 6.1 Sol and 6.1 Terra searched and answered with citations. GPT-6
-# Luna kept searching and never answered, so its entry has no flag.
+# Luna kept searching and never answered, so its entry has no flag. GPT-6.3
+# Astra passed 24 of 24 turns of the gateway's own loop (2026-12-24). GPT-6.2
+# Sol and Astra passed the 2026-12-01 survey; until 2026-12-24 they had only
+# flag-only entries, so their first match was the param-less family entry
+# and the gateway forwarded temperature (a 400) and dropped reasoning_effort.
+# Live 2026-12-24 they behave like 6.1 Sol in every case above. Since then a
+# reasoning_effort of "none" or "minimal" reaches them and is a Bedrock 400,
+# as on 6.1 Sol, where before it was ignored.
+[[model]]
+match = "openai.gpt-6.3-astra"
+capabilities = ["drop_sampling_params", "openai_text_format", "web_search"]
+[model.params]
+reasoning_path = "openai_effort"
+
+[[model]]
+match = "openai.gpt-6.2-sol"
+capabilities = ["drop_sampling_params", "openai_text_format", "web_search"]
+[model.params]
+reasoning_path = "openai_effort"
+
+[[model]]
+match = "openai.gpt-6.2-astra"
+capabilities = ["drop_sampling_params", "openai_text_format", "web_search"]
+[model.params]
+reasoning_path = "openai_effort"
+
 [[model]]
 match = "openai.gpt-6.1-sol"
 capabilities = ["drop_sampling_params", "openai_text_format", "web_search"]
@@ -821,18 +930,8 @@ available_regions = ["us-east-1", "us-east-2", "us-west-2"]
 #   Pixtral Large, Palmyra X4 / X5, Palmyra Vision 7B, Pegasus;
 # - mantle-backed (GPT-5.x, gpt-oss): Bedrock's own web search, not the
 #   gateway's; the header is ignored there.
-# GPT-6.2 has no entry of its own; the openai.gpt-6 family entry above stays
-# its first match.
 [[model]]
 match = "amazon.nova-2-lite"
-capabilities = ["web_search"]
-
-[[model]]
-match = "openai.gpt-6.2-sol"
-capabilities = ["web_search"]
-
-[[model]]
-match = "openai.gpt-6.2-astra"
 capabilities = ["web_search"]
 
 [[model]]

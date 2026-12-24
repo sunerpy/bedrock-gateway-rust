@@ -656,6 +656,48 @@ fn golden(name: &str) -> ResponsesRequest {
     })
 }
 
+/// Live 2026-12-24: Claude 5.5 / 5.6 and Fable 5.1 / 5.2 refuse toolChoice
+/// any and tool. On /responses the gateway sends auto for them and keeps the
+/// forced choice for a model that takes it.
+#[tokio::test]
+async fn responses_assemble_sends_auto_for_a_model_that_refuses_forced_tool_choice() {
+    let provider = test_provider_with_config(false, project_capability_config()).await;
+    let forced = [
+        ResponsesToolChoice::String("required".to_string()),
+        ResponsesToolChoice::Object(json!({ "type": "function", "name": "get_weather" })),
+    ];
+    for (model, refuses) in [
+        ("global.anthropic.claude-opus-5-6", true),
+        ("us.anthropic.claude-sonnet-5-6", true),
+        ("global.anthropic.claude-opus-5-5", true),
+        ("global.anthropic.claude-fable-5-1", true),
+        ("global.anthropic.claude-sonnet-5", false),
+        ("global.openai.gpt-6.3-astra", false),
+    ] {
+        for choice in forced.clone() {
+            let mut req = base_request();
+            req.model = model.to_string();
+            req.tools = Some(vec![weather_function_tool()]);
+            req.tool_choice = Some(choice.clone());
+            let assembled = provider
+                .assemble(&req, model, "req-test", false, false)
+                .await
+                .unwrap_or_else(|e| panic!("{model}: {e}"));
+            let tool_config = assembled.tool_config.expect("toolConfig");
+            let sent = &tool_config["toolChoice"];
+            let expected = match (&choice, refuses) {
+                (_, true) => json!({ "auto": {} }),
+                (ResponsesToolChoice::String(_), false) => json!({ "any": {} }),
+                (ResponsesToolChoice::Object(_), false) => {
+                    json!({ "tool": { "name": "get_weather" } })
+                }
+            };
+            assert_eq!(sent, &expected, "{model} {choice:?}");
+            assert_eq!(tool_config["tools"][0]["toolSpec"]["name"], "get_weather");
+        }
+    }
+}
+
 async fn tool_search_provider() -> BedrockResponsesProvider {
     test_provider_with_config(true, project_capability_config()).await
 }
@@ -677,6 +719,17 @@ async fn tool_search_body(
         serde_json::from_slice(&body).expect("body json"),
         assembled.tool_registry,
     )
+}
+
+/// The tool-search lane (InvokeModel Messages body) gets the same auto choice
+/// for a model that refuses a forced one.
+#[tokio::test]
+async fn tool_search_lane_sends_auto_for_a_forced_tool_choice_the_model_refuses() {
+    let provider = tool_search_provider().await;
+    let mut req = golden("request-1");
+    req.tool_choice = Some(ResponsesToolChoice::String("required".to_string()));
+    let (body, _) = tool_search_body(&provider, &req).await;
+    assert_eq!(body["tool_choice"], json!({ "type": "auto" }));
 }
 
 fn tool_names(body: &Value) -> Vec<String> {
@@ -1252,7 +1305,11 @@ fn assembled_snapshot(a: &AssembledConverse) -> Value {
 /// Converse slots, the tool registry and the InvokeModel body bytes recorded
 /// from it (`tests/golden/fixtures/responses_web_search/undeclared-expected.json`).
 /// The Nova case is recorded without Claude's signed thinking, which Nova
-/// (no `signed_reasoning_replay`) no longer gets.
+/// (no `signed_reasoning_replay`) no longer gets. The
+/// `converse-client-web-search-tool` case (Sonnet 5.5, `tool_choice:
+/// "required"`) is recorded with `auto` since 2026-12-24: Bedrock refuses a
+/// forced choice for Sonnet 5.5 (`no_forced_tool_choice`), so the recorded
+/// `any` was a request known to fail.
 #[tokio::test]
 async fn undeclared_requests_keep_todays_bytes() {
     use crate::domain::WebSearchHeader;

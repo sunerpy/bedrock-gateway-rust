@@ -106,6 +106,23 @@ fn map_tool_choice(tool_choice: &ToolChoice) -> Result<Value, AppError> {
     }
 }
 
+/// Replace a forced `toolChoice` (`any` or `tool`) in a built Bedrock
+/// `toolConfig` with `auto`, for a model with
+/// [`Capability::NoForcedToolChoice`](crate::config::Capability::NoForcedToolChoice).
+/// The declared tools stay as they are; `auto`, `none` and an absent choice
+/// are left alone.
+pub fn send_auto_tool_choice(config: &mut Value) {
+    let Some(obj) = config.as_object_mut() else {
+        return;
+    };
+    let forced = obj
+        .get("toolChoice")
+        .is_some_and(|choice| choice.get("any").is_some() || choice.get("tool").is_some());
+    if forced {
+        obj.insert("toolChoice".to_string(), json!({ "auto": {} }));
+    }
+}
+
 /// Build the Bedrock `toolConfig` object from request tools + tool_choice.
 ///
 /// Ports bedrock.py:1191-1207. Every tool becomes a `toolSpec` via

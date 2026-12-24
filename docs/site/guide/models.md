@@ -28,8 +28,8 @@ The gateway sends the ID to Bedrock as you wrote it, so a profile keeps its rout
 ## Claude
 
 Claude Sonnet, Opus, Haiku and Fable are served through Bedrock's Converse API, on both Chat Completions and
-Responses. Recent versions are reached through inference profiles, for example `global.anthropic.claude-sonnet-5-5`,
-`us.anthropic.claude-opus-5-5`, `global.anthropic.claude-haiku-5-5` or `global.anthropic.claude-fable-5-1`.
+Responses. Recent versions are reached through inference profiles, for example `global.anthropic.claude-sonnet-5-6`,
+`us.anthropic.claude-opus-5-6`, `global.anthropic.claude-haiku-5-5` or `global.anthropic.claude-fable-5-1`.
 
 The gateway handles the differences between versions for you. On the versions that reject `temperature` and
 `top_p`, it drops them. On the versions that think adaptively, `reasoning_effort` becomes the effort the model
@@ -48,7 +48,7 @@ OpenAI's models on Bedrock are called by short names:
 | -------------------------------------------------- | ------------------------------------ | ---------------- | --------- |
 | `gpt-5.4`, `gpt-5.5`                               | Bedrock's OpenAI-compatible endpoint | Yes              | Yes       |
 | `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`     | Bedrock's OpenAI-compatible endpoint | Yes              | Yes       |
-| `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra` | Bedrock Converse, global profile | Yes              | Yes       |
+| `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra` | Bedrock Converse, global profile | Yes              | Yes       |
 | `gpt-oss-120b`, `gpt-oss-20b`                      | Bedrock's OpenAI-compatible endpoint | Yes              | No        |
 
 - **GPT-5.x and gpt-oss** go to Bedrock's OpenAI-compatible endpoint, which needs a Bedrock API key

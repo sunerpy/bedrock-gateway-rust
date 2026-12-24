@@ -145,7 +145,9 @@ fn web_search_flag_is_on_the_verified_entries_only() {
             "amazon.nova-2-lite",
             "anthropic.claude",
             "claude-opus-5-5",
+            "claude-opus-5-6",
             "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             "deepseek.v3",
             "minimax.minimax-m2.1",
             "mistral.devstral-2",
@@ -160,6 +162,7 @@ fn web_search_flag_is_on_the_verified_entries_only() {
             "openai.gpt-6.1-terra",
             "openai.gpt-6.2-astra",
             "openai.gpt-6.2-sol",
+            "openai.gpt-6.3-astra",
             "qwen.qwen3",
             "xai.grok-4",
             "zai.glm",
@@ -260,6 +263,7 @@ fn test_fable_5_1_capabilities_and_cache_floor() {
         Capability::DropSamplingParams,
         Capability::CacheTtl1h,
         Capability::ToolSearch,
+        Capability::NoForcedToolChoice,
     ]
     .into_iter()
     .collect();
@@ -617,6 +621,7 @@ fn claude_5_5_entries_are_declared_before_their_5_parents() {
             Capability::DropSamplingParams,
             Capability::CacheTtl1h,
             Capability::ToolSearch,
+            Capability::NoForcedToolChoice,
             Capability::WebSearch,
         ]
         .into_iter()
@@ -680,7 +685,7 @@ fn signed_reasoning_replay_is_on_the_claude_catch_all_and_the_gpt_6_family_entry
         })
         .map(|(at, e)| (at, e.match_pattern.as_str()))
         .collect();
-    assert_eq!(specific.len(), 5, "{specific:?}");
+    assert_eq!(specific.len(), 8, "{specific:?}");
     for (at, pattern) in specific {
         assert!(at < family_at, "{pattern} must precede openai.gpt-6");
     }
@@ -694,6 +699,9 @@ fn gpt_6_family_entries_and_aliases() {
         ("gpt-6-sol", "openai.gpt-6-sol"),
         ("gpt-6-luna", "openai.gpt-6-luna"),
         ("gpt-6-astra", "openai.gpt-6-astra"),
+        ("gpt-6.3-astra", "openai.gpt-6.3-astra"),
+        ("gpt-6.2-sol", "openai.gpt-6.2-sol"),
+        ("gpt-6.2-astra", "openai.gpt-6.2-astra"),
     ] {
         let entry = cfg
             .entry_for_match(canonical)
@@ -773,10 +781,12 @@ fn tool_search_flag_matches_the_claude_compatibility_list() {
             "claude-opus-4-8",
             "claude-opus-5",
             "claude-opus-5-5",
+            "claude-opus-5-6",
             "claude-sonnet-4-5",
             "claude-sonnet-4-6",
             "claude-sonnet-5",
             "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
         ]
     );
     let default = cfg.entry_for_match("default").expect("default entry");
@@ -803,6 +813,7 @@ fn claude_fable_5_2_and_gpt_6_1_terra_entries() {
         Capability::DropSamplingParams,
         Capability::CacheTtl1h,
         Capability::ToolSearch,
+        Capability::NoForcedToolChoice,
     ]
     .into_iter()
     .collect();
@@ -831,6 +842,84 @@ fn claude_fable_5_2_and_gpt_6_1_terra_entries() {
         .aliases
         .iter()
         .any(|a| a.from == "gpt-6.1-terra" && a.to == "global.openai.gpt-6.1-terra"));
+}
+
+#[test]
+fn claude_5_6_entries_are_declared_before_their_5_parents() {
+    // Live 2026-12-24 (us-east-2): Opus 5.6 and Sonnet 5.6 behave like 5.5.
+    // Params come from the FIRST substring match, and `claude-opus-5` /
+    // `claude-sonnet-5` are substrings of the 5.6 ids, so the 5.6 entries
+    // must come first. `claude-*-5-5` is not a substring of a 5.6 id.
+    let cfg = load_project_config();
+    let pos = |m: &str| {
+        cfg.models
+            .iter()
+            .position(|e| e.match_pattern == m)
+            .unwrap_or_else(|| panic!("{m} entry must exist"))
+    };
+    assert!(pos("claude-opus-5-6") < pos("claude-opus-5"));
+    assert!(pos("claude-sonnet-5-6") < pos("claude-sonnet-5"));
+    assert!(!"anthropic.claude-opus-5-6".contains("claude-opus-5-5"));
+
+    for m in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+        let entry = cfg.entry_for_match(m).unwrap();
+        let caps: HashSet<Capability> = entry.capabilities.iter().copied().collect();
+        let expected: HashSet<Capability> = [
+            Capability::NoAssistantPrefill,
+            Capability::AdaptiveThinking,
+            Capability::DropSamplingParams,
+            Capability::CacheTtl1h,
+            Capability::ToolSearch,
+            Capability::NoForcedToolChoice,
+            Capability::WebSearch,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(caps, expected, "{m}");
+        assert_eq!(entry.params.cache_min_tokens, Some(512), "{m}");
+        assert_eq!(
+            entry.params.reasoning_path,
+            Some(ReasoningPath::AdaptiveThinking),
+            "{m}"
+        );
+    }
+}
+
+#[test]
+fn no_forced_tool_choice_capability_parses() {
+    let cfg = ModelCapabilityConfig::from_toml_str(
+        "[[model]]\nmatch = \"x.y\"\ncapabilities = [\"no_forced_tool_choice\"]\n",
+    )
+    .expect("config with no_forced_tool_choice must parse");
+    let entry = cfg.entry_for_match("x.y").unwrap();
+    assert!(entry.has_capability(Capability::NoForcedToolChoice));
+}
+
+#[test]
+fn no_forced_tool_choice_sits_on_the_models_bedrock_refuses_it_for() {
+    // Live 2026-12-24 (Converse, toolChoice any and tool, no thinking): these
+    // answer 400 "tool_choice: type \"tool\" and \"any\" are not supported for
+    // this model". Opus / Sonnet 5, Haiku 5.5, Fable 5, the 4.x models, GPT-6.x
+    // and the open-weight models answered 200, so the family entries stay off.
+    let cfg = load_project_config();
+    let mut flagged: Vec<&str> = cfg
+        .models
+        .iter()
+        .filter(|e| e.has_capability(Capability::NoForcedToolChoice))
+        .map(|e| e.match_pattern.as_str())
+        .collect();
+    flagged.sort_unstable();
+    assert_eq!(
+        flagged,
+        vec![
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-opus-5-6",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
+        ]
+    );
 }
 
 #[test]

@@ -2549,41 +2549,42 @@ async fn budget_exhausted_without_search_stays_incomplete() {
 
 #[tokio::test]
 async fn required_becomes_auto_after_first_search() {
-    for path in [Path::Converse, Path::Invoke] {
-        let search = FakeSearch::new(Vec::new());
-        let provider = provider(&search);
-        let mut request = request_1(path.tool_search());
-        request.tool_choice = Some(ResponsesToolChoice::String("required".to_string()));
-        request.reasoning = None;
-        let req = normalized(request, WebSearchHeader::On);
-        let steps = [
-            output(vec![search_call("t1", "q")], "tool_use", (10, 5)),
-            output(vec![say("Done.")], "end_turn", (10, 5)),
-        ];
-        let run = run_on(path, &provider, &req, &steps).await.unwrap();
-        let choice = |sent: &Sent| {
-            sent.body
-                .pointer("/tool_config/toolChoice")
-                .or_else(|| sent.body.get("tool_choice"))
-                .cloned()
-                .unwrap()
-        };
-        let (first, second) = (choice(&run.sent[0]), choice(&run.sent[1]));
-        if path.tool_search() {
-            assert_eq!(
-                (first, second),
+    // Sonnet 5 takes a forced choice; Sonnet 5.5 refuses it
+    // (`no_forced_tool_choice`), so it gets auto from the first step.
+    for (model, forced) in [("global.anthropic.claude-sonnet-5", true), (SONNET, false)] {
+        for path in [Path::Converse, Path::Invoke] {
+            let search = FakeSearch::new(Vec::new());
+            let provider = provider(&search);
+            let mut request = request_1(path.tool_search());
+            request.model = model.to_string();
+            request.tool_choice = Some(ResponsesToolChoice::String("required".to_string()));
+            request.reasoning = None;
+            let req = normalized(request, WebSearchHeader::On);
+            let steps = [
+                output(vec![search_call("t1", "q")], "tool_use", (10, 5)),
+                output(vec![say("Done.")], "end_turn", (10, 5)),
+            ];
+            let run = run_on(path, &provider, &req, &steps).await.unwrap();
+            let choice = |sent: &Sent| {
+                sent.body
+                    .pointer("/tool_config/toolChoice")
+                    .or_else(|| sent.body.get("tool_choice"))
+                    .cloned()
+                    .unwrap()
+            };
+            let (first, second) = (choice(&run.sent[0]), choice(&run.sent[1]));
+            let (any, auto) = if path.tool_search() {
                 (json!({ "type": "any" }), json!({ "type": "auto" }))
-            );
-        } else {
-            assert_eq!(
-                (first, second),
+            } else {
                 (json!({ "any": {} }), json!({ "auto": {} }))
-            );
+            };
+            let expected_first = if forced { any } else { auto.clone() };
+            assert_eq!((first, second), (expected_first, auto), "{model} {path:?}");
+            assert!(matches!(
+                &run.response().tool_choice,
+                Some(ResponsesToolChoice::String(choice)) if choice == "required"
+            ));
         }
-        assert!(matches!(
-            &run.response().tool_choice,
-            Some(ResponsesToolChoice::String(choice)) if choice == "required"
-        ));
     }
 }
 

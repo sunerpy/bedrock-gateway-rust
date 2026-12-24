@@ -93,6 +93,13 @@ pub enum Capability {
     /// models answer 400 to either field, so a conversation that moves to one
     /// of them from Claude drops the blocks and keeps the rest of the turn.
     SignedReasoningReplay,
+    /// Bedrock refuses any forced tool choice for this model (Converse
+    /// `toolChoice` `any` or `tool`, Messages `tool_choice` `any` or `tool`):
+    /// "tool_choice: type \"tool\" and \"any\" are not supported for this
+    /// model". The gateway sends `auto` instead when a request asks for
+    /// `required` or a specific tool, so the request succeeds and the model
+    /// still sees every declared tool.
+    NoForcedToolChoice,
 }
 
 /// The strategy used to express reasoning/extended-thinking to Bedrock.
